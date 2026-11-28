@@ -668,3 +668,95 @@ func TestReplaceMacros_DuplicateMacroNamesLastWins(t *testing.T) {
 		t.Fatalf("duplicate define must behave as last-wins: %q vs %q", dupResult.Content, singleResult.Content)
 	}
 }
+
+// TestHasStatementEnded_CursorKeywords_EndStatement: курсорные операторы
+// open/fetch/close/deallocate и макро-литералы Diasoft рвут оператор —
+// иначе оператор перед курсорным блоком поглощает fetch-список
+// (FP-семья bch_cls.sql: tableFullScan/forceOrder2Tbl/ansiInJoin).
+func TestHasStatementEnded_CursorKeywords_EndStatement(t *testing.T) {
+	lines := []string{
+		"fetch instr_class into @classifier, @rubrika",
+		"open instr_class",
+		"close instr_class",
+		"deallocate instr_class",
+		"__declare_cursor__(instr_class)",
+		"__fetch_next__ instr_class into @classifier, @rubrika",
+		"__deallocate_cursor__ instr_class",
+		"  fetch instr_class into @classtype,",
+		"deallocate cursor instr_class",
+	}
+	stmtBuffer := []string{"select classtype, classifier", "from #classes", "m_isolat"}
+	for _, line := range lines {
+		if !hasStatementEnded(strings.ToLower(line), stmtBuffer) {
+			t.Fatalf("hasStatementEnded should end statement on cursor keyword line %q", line)
+		}
+	}
+}
+
+// TestHasStatementEnded_CursorKeywordCollisions_DoesNotEnd: не-коллизии —
+// статус-токены курсорного цикла, функции openrowset/openquery и строковые
+// литералы не являются границей оператора.
+func TestHasStatementEnded_CursorKeywordCollisions_DoesNotEnd(t *testing.T) {
+	stmtBuffer := []string{"select classtype, classifier", "from #classes", "m_isolat"}
+	lines := []string{
+		"and @@fetch_status = 0",
+		"@@fetch_status = 0",
+		"__fetch_status__ = 0",
+		"and __fetch_status__ = 0",
+		"and @fetch = 5",
+		"@close = 0,",
+		"from openrowset('sqloledb', 'server=.;uid=sa;pwd=pw') t",
+		"from openquery(linked_srv, 'select 1') t",
+		"from openxml(@idoc, 'root') t",
+		"set @s = 'text fetch open close text'",
+	}
+	for _, line := range lines {
+		if hasStatementEnded(strings.ToLower(line), stmtBuffer) {
+			t.Fatalf("hasStatementEnded should not end statement on collision line %q", line)
+		}
+	}
+
+	// while — существующая граница оператора: статус-токен не добавляет разрыва
+	// (результат по строке с токеном совпадает с той же строкой без токена).
+	withToken := hasStatementEnded(strings.ToLower("while @@fetch_status = 0"), stmtBuffer)
+	withoutToken := hasStatementEnded(strings.ToLower("while 1 = 0"), stmtBuffer)
+	if withToken != true || withoutToken != true {
+		t.Fatalf("while is a pre-existing statement boundary: withToken=%v, withoutToken=%v, want both true", withToken, withoutToken)
+	}
+}
+
+// TestHasFromClauseEnded_CursorBlock: FROM закрывается на операторах курсорного
+// блока и не закрывается на M_ISOLAT/@-переменных; SQL-клаузы закрываются как
+// прежде.
+func TestHasFromClauseEnded_CursorBlock(t *testing.T) {
+	cases := []struct {
+		line string
+		want bool
+	}{
+		{"select x from #classes m_isolat", false},
+		{"m_isolat", false},
+		{"m_forceorder", false},
+		{"@close = 0,", false},
+		{"and @@fetch_status = 0", false},
+		{"__fetch_status__ = 0", false},
+		{"open instr_class", true},
+		{"fetch instr_class into @classifier, @rubrika", true},
+		{"close instr_class", true},
+		{"deallocate instr_class", true},
+		{"__declare_cursor__(instr_class)", true},
+		{"__fetch_next__ instr_class into @classifier", true},
+		{"__deallocate_cursor__ instr_class", true},
+		{"while @@fetch_status = 0", true},
+		{"where x = 1", true},
+		{"group by", true},
+		{"order by x", true},
+		{"having x = 1", true},
+		{"union", true},
+		{"select x from t;", true},
+	}
+	for _, tc := range cases {
+		if got := hasFromClauseEnded(tc.line); got != tc.want {
+			t.Fatalf("hasFromClauseEnded(%q) = %v, want %v", tc.line, got, tc.want)
+		}
+	}
+}

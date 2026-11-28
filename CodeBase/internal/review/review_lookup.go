@@ -988,6 +988,23 @@ func toLowerASCIIPreservingLen(text string) string {
 	return string(b)
 }
 
+// maskAtVarsPreservingLen заменяет байты @-переменных (@x, @@x) на NUL,
+// сохраняя длину строки: маскированная копия пригодна для позиционного
+// сканирования оригинала (индексы совпадают), а `@Close`/`@@FETCH_STATUS`
+// не матчатся как ключевые слова (NUL — не word-символ).
+func maskAtVarsPreservingLen(s string) string {
+	if !strings.Contains(s, "@") {
+		return s
+	}
+	b := []byte(s)
+	for _, loc := range reParserAtVar.FindAllStringIndex(s, -1) {
+		for i := loc[0]; i < loc[1]; i++ {
+			b[i] = 0x00
+		}
+	}
+	return string(b)
+}
+
 func safeSliceByBounds(text string, start, end int) (string, bool) {
 	if start < 0 {
 		start = 0
@@ -1120,6 +1137,9 @@ func findMatchingParen(text string, openIdx int) int {
 
 func findTopLevelFromClauseBounds(text string) (int, int, bool) {
 	lower := toLowerASCIIPreservingLen(text)
+	// @-переменные маскируются с сохранением длины: `@Close` не матчится
+	// как терминатор close при позиционном сканировании
+	scan := maskAtVarsPreservingLen(lower)
 	fromIdx := -1
 	depth := 0
 	inString := false
@@ -1147,7 +1167,7 @@ func findTopLevelFromClauseBounds(text string) (int, int, bool) {
 			}
 		}
 
-		if depth == 0 && keywordMatchAt(lower, i, "from") {
+		if depth == 0 && keywordMatchAt(scan, i, "from") {
 			fromIdx = i
 			break
 		}
@@ -1157,7 +1177,9 @@ func findTopLevelFromClauseBounds(text string) (int, int, bool) {
 		return 0, 0, false
 	}
 
-	// Ищем конец FROM clause
+	// Ищем конец FROM clause: SQL-клаузы + зеркало словаря границ оператора
+	// (open/fetch/close/deallocate, макро-литералы курсоров и прочие операторы
+	// T-SQL не могут встретиться внутри FROM; см. fromClauseTerminators)
 	endIdx := len(lower)
 	for i := fromIdx + 4; i < len(lower); i++ {
 		ch := lower[i]
@@ -1183,13 +1205,28 @@ func findTopLevelFromClauseBounds(text string) (int, int, bool) {
 		}
 
 		if depth == 0 {
-			if keywordMatchAt(lower, i, "where") ||
-				keywordMatchAt(lower, i, "group by") ||
-				keywordMatchAt(lower, i, "order by") ||
-				keywordMatchAt(lower, i, "having") ||
-				keywordMatchAt(lower, i, "union") ||
-				keywordMatchAt(lower, i, "except") ||
-				keywordMatchAt(lower, i, "intersect") {
+			if keywordMatchAt(scan, i, "where") ||
+				keywordMatchAt(scan, i, "group by") ||
+				keywordMatchAt(scan, i, "order by") ||
+				keywordMatchAt(scan, i, "having") ||
+				keywordMatchAt(scan, i, "union") ||
+				keywordMatchAt(scan, i, "except") ||
+				keywordMatchAt(scan, i, "intersect") ||
+				keywordMatchAt(scan, i, "open") ||
+				keywordMatchAt(scan, i, "fetch") ||
+				keywordMatchAt(scan, i, "close") ||
+				keywordMatchAt(scan, i, "deallocate") ||
+				keywordMatchAt(scan, i, "while") ||
+				keywordMatchAt(scan, i, "begin") ||
+				keywordMatchAt(scan, i, "declare") ||
+				keywordMatchAt(scan, i, "exec") ||
+				keywordMatchAt(scan, i, "execute") ||
+				keywordMatchAt(scan, i, "if") ||
+				keywordMatchAt(scan, i, "return") ||
+				keywordMatchAt(scan, i, "go") ||
+				keywordMatchAt(scan, i, "__declare_cursor__") ||
+				keywordMatchAt(scan, i, "__fetch_next__") ||
+				keywordMatchAt(scan, i, "__deallocate_cursor__") {
 				endIdx = i
 				break
 			}
@@ -1335,6 +1372,12 @@ func parseTableWithAlias(part string) tableFromClause {
 	// Очищаем имя таблицы от скобок, которые могли попасть из-за неправильного разделения
 	result.TableName = strings.Trim(tokens[0], "()")
 
+	// Guard: @-переменная не является таблицей (артефакт парсинга fetch-списков
+	// и строковых литералов лог-макросов); реальных `from @t` в корпусе нет
+	if strings.HasPrefix(result.TableName, "@") {
+		return tableFromClause{}
+	}
+
 	// Guard: SQL-ключевое слово не может быть именем таблицы (артефакт парсинга)
 	if _, reserved := sqlReservedTableNames[result.TableName]; reserved {
 		return tableFromClause{}
@@ -1365,6 +1408,8 @@ func extractTablesFromFromClause(fullText string) []tableFromClause {
 	// Удаляем комментарии перед парсингом
 	fullText = removeComments(fullText)
 	lower := toLowerASCIIPreservingLen(fullText)
+	// @-переменные маскируются с сохранением длины (позиции совпадают с fullText)
+	scan := maskAtVarsPreservingLen(lower)
 
 	// Для UPDATE ... FROM синтаксиса: ищем FROM после SET,
 	// пропуская FROM внутри скобок (подзапросы в SET)
@@ -1382,20 +1427,39 @@ func extractTablesFromFromClause(fullText string) []tableFromClause {
 						depth--
 					}
 				}
-				if depth == 0 && lower[i] == ' ' && lower[i+1:i+5] == "from" && (i+5 >= len(lower) || lower[i+5] == ' ') {
+				if depth == 0 && scan[i] == ' ' && scan[i+1:i+5] == "from" && (i+5 >= len(scan) || scan[i+5] == ' ') {
 					fromIdx = i
 					break
 				}
 			}
 			if fromIdx >= 0 {
 				fromStart := fromIdx
-				// Ищем конец FROM clause (до WHERE, GROUP BY, ORDER BY и т.д.)
+				// Ищем конец FROM clause: SQL-клаузы + зеркало словаря границ
+				// оператора (см. fromClauseTerminators)
 				fromEnd := len(lower)
 				for i := fromStart + 5; i < len(lower); i++ {
-					if keywordMatchAt(lower, i, "where") ||
-						keywordMatchAt(lower, i, "group by") ||
-						keywordMatchAt(lower, i, "order by") ||
-						keywordMatchAt(lower, i, "having") {
+					if keywordMatchAt(scan, i, "where") ||
+						keywordMatchAt(scan, i, "group by") ||
+						keywordMatchAt(scan, i, "order by") ||
+						keywordMatchAt(scan, i, "having") ||
+						keywordMatchAt(scan, i, "union") ||
+						keywordMatchAt(scan, i, "except") ||
+						keywordMatchAt(scan, i, "intersect") ||
+						keywordMatchAt(scan, i, "open") ||
+						keywordMatchAt(scan, i, "fetch") ||
+						keywordMatchAt(scan, i, "close") ||
+						keywordMatchAt(scan, i, "deallocate") ||
+						keywordMatchAt(scan, i, "while") ||
+						keywordMatchAt(scan, i, "begin") ||
+						keywordMatchAt(scan, i, "declare") ||
+						keywordMatchAt(scan, i, "exec") ||
+						keywordMatchAt(scan, i, "execute") ||
+						keywordMatchAt(scan, i, "if") ||
+						keywordMatchAt(scan, i, "return") ||
+						keywordMatchAt(scan, i, "go") ||
+						keywordMatchAt(scan, i, "__declare_cursor__") ||
+						keywordMatchAt(scan, i, "__fetch_next__") ||
+						keywordMatchAt(scan, i, "__deallocate_cursor__") {
 						fromEnd = i
 						break
 					}

@@ -903,6 +903,12 @@ func TestCheckProcParamDefValue_Coverage(t *testing.T) {
 			wantCount:    0,
 		},
 		{
+			name:         "mandatory param without default",
+			defaultValue: "",
+			body:         "create proc P (@x int) as\nbegin\n  select @x\nend",
+			wantCount:    0,
+		},
+		{
 			name:         "assigned before use",
 			defaultValue: "null",
 			body:         "create proc P (@x int = null)\nas\nbegin\n  select @x = 1\n  select @x\nend",
@@ -926,6 +932,14 @@ func TestCheckProcParamDefValue_Coverage(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			assertRuleFindings(t, RuleProcParamDefValue, ruleCase{name: tc.name, wantCount: tc.wantCount, wantObject: "@x"}, findings)
+			if tc.wantCount > 0 {
+				// Формулировка различает три класса параметров (обязательный,
+				// = NULL, = 0): срабатывание — только на среднем
+				want := "Параметр со значением по умолчанию NULL требует присвоения в начале процедуры"
+				if findings[0].Message != want {
+					t.Fatalf("message = %q, want %q", findings[0].Message, want)
+				}
+			}
 		})
 	}
 }

@@ -74,7 +74,7 @@ var ruleCatalog = map[RuleID]ruleMeta{
 	},
 	RuleProcParamDefValue: {
 		Severity:    SeverityDeployStopper,
-		Description: "Параметр процедуры без значения по умолчанию",
+		Description: "Параметр со значением по умолчанию NULL без присвоения до первого использования",
 		Build: func(r *Runner, ctx context.Context, parsed *sqlparser.ParseResult, file *indexedFile) ([]Finding, error) {
 			return r.checkProcParamDefValue(ctx, parsed, file)
 		},

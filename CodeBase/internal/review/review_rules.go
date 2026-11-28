@@ -2253,7 +2253,7 @@ func (r *Runner) checkProcParamDefValue(ctx context.Context, parsed *sqlparser.P
 				findings = append(findings, Finding{
 					Rule:             RuleProcParamDefValue,
 					Severity:         SeverityDeployStopper,
-					Message:          "Параметр без значения по умолчанию требует присвоения в начале процедуры",
+					Message:          "Параметр со значением по умолчанию NULL требует присвоения в начале процедуры",
 					File:             file.Path,
 					Line:             proc.LineStart,
 					Object:           param.Name,
@@ -2968,6 +2968,26 @@ func (r *Runner) checkAnsiInJoin(ctx context.Context, file *indexedFile) ([]Find
 	commaLine := 0
 	firstTable := ""
 
+	// closeFromClause фиксирует finding (запятая без JOIN) и сбрасывает регион FROM.
+	closeFromClause := func() {
+		if hasComma && !hasJoin {
+			findings = append(findings, Finding{
+				Rule:             RuleAnsiInJoin,
+				Severity:         SeverityDeployStopper,
+				Message:          "Используйте ANSI-синтаксис для соединения таблиц (JOIN вместо запятой в FROM)",
+				File:             file.Path,
+				Line:             commaLine,
+				Object:           firstTable,
+				CurrentProductID: file.DsProductID,
+			})
+		}
+		inFromClause = false
+		hasJoin = false
+		hasComma = false
+		commaLine = 0
+		firstTable = ""
+	}
+
 	for i, line := range lines {
 		lineNum := i + 1
 
@@ -2979,9 +2999,20 @@ func (r *Runner) checkAnsiInJoin(ctx context.Context, file *indexedFile) ([]Find
 
 		lower := strings.ToLower(line)
 
+		// Начало нового оператора (select/insert/update/delete/declare/...)
+		// закрывает «прилипшую» FROM-часть предыдущего оператора: запятые
+		// SELECT-списков, SET/DECLARE-списков и присваиваний
+		// select @a = 0, @b = 0 не относятся к FROM. Подзапросы защищены
+		// условием parenDepth <= 0 (внутри скобок глубина >= 1).
+		if inFromClause && parenDepth <= 0 && ansiJoinLineStartsStatement(strings.TrimSpace(lower)) {
+			closeFromClause()
+		}
+
 		// Ищем начало FROM clause
+		fromIdx := -1
+		openedHere := false
 		if !inFromClause {
-			fromIdx := findKeywordPosition(lower, "from")
+			fromIdx = findKeywordPosition(lower, "from")
 			if fromIdx >= 0 && !isInComment(line, fromIdx) {
 				// Проверяем, что это не подзапрос (проверяем глубину скобок до FROM)
 				depthBefore := 0
@@ -2993,21 +3024,13 @@ func (r *Runner) checkAnsiInJoin(ctx context.Context, file *indexedFile) ([]Find
 						depthBefore--
 					}
 				}
-				if depthBefore == 0 {
+				if depthBefore == 0 && !cursorOpPrecedesFrom(lower, fromIdx) {
 					inFromClause = true
+					openedHere = true
 					parenDepth = 0
 					hasJoin = false
 					hasComma = false
 					firstTable = extractFirstTableFromFromClause(line[fromIdx+4:])
-					// Считаем скобки в оставшейся части строки после FROM
-					for j := fromIdx + 4; j < len(line); j++ {
-						switch line[j] {
-						case '(':
-							parenDepth++
-						case ')':
-							parenDepth--
-						}
-					}
 				}
 			}
 		}
@@ -3027,9 +3050,20 @@ func (r *Runner) checkAnsiInJoin(ctx context.Context, file *indexedFile) ([]Find
 			hasJoin = true
 		}
 
-		// Считаем скобки и ищем запятую
-		for j, ch := range line {
-			switch ch {
+		// Считаем скобки и ищем запятую. Подсчёт начинается после FROM на строке
+		// открытия региона (запятые SELECT-списка до FROM не считаются) и
+		// останавливается на терминаторе FROM-части нулевой глубины: запятые
+		// WHERE/GROUP BY/ORDER BY-хвоста и следующего оператора — не из FROM.
+		maskedScan := maskAtVarsPreservingLen(lower)
+		scanFrom := 0
+		if openedHere && fromIdx >= 0 {
+			scanFrom = fromIdx + 4
+		}
+		for j := scanFrom; j < len(line); j++ {
+			if parenDepth == 0 && ansiJoinTerminatorAt(maskedScan, j) {
+				break
+			}
+			switch line[j] {
 			case '(':
 				parenDepth++
 			case ')':
@@ -3044,23 +3078,7 @@ func (r *Runner) checkAnsiInJoin(ctx context.Context, file *indexedFile) ([]Find
 
 		// Проверяем конец FROM clause (WHERE, GROUP BY, HAVING, ORDER BY, UNION, EXCEPT, INTERSECT, ;)
 		if hasFromClauseEnded(lower) {
-			// Проверяем результат
-			if hasComma && !hasJoin {
-				findings = append(findings, Finding{
-					Rule:             RuleAnsiInJoin,
-					Severity:         SeverityDeployStopper,
-					Message:          "Используйте ANSI-синтаксис для соединения таблиц (JOIN вместо запятой в FROM)",
-					File:             file.Path,
-					Line:             commaLine,
-					Object:           firstTable,
-					CurrentProductID: file.DsProductID,
-				})
-			}
-			inFromClause = false
-			hasJoin = false
-			hasComma = false
-			commaLine = 0
-			firstTable = ""
+			closeFromClause()
 		}
 	}
 
@@ -3078,6 +3096,79 @@ func (r *Runner) checkAnsiInJoin(ctx context.Context, file *indexedFile) ([]Find
 	}
 
 	return findings, nil
+}
+
+// ansiJoinStatementStartKeywords — ключевые слова начала оператора для
+// строковой машины ansiInJoin: строка, начинающаяся с такого слова,
+// открывает новый оператор и закрывает FROM-часть предыдущего.
+// `end` исключён: это токен уровня выражения (CASE…end может стоять
+// отдельной строкой внутри JOIN…ON), закрытие региона на нём — FN-риск
+// без защитной ценности (блочный end недостижим: begin/while/if/if-ветки
+// закрывают регион раньше).
+var ansiJoinStatementStartKeywords = []string{
+	"select", "insert", "update", "delete",
+	"exec", "execute", "declare", "if", "while", "begin",
+	"return", "goto", "go", "commit", "rollback",
+	"open", "fetch", "close", "deallocate",
+	"__declare_cursor__", "__fetch_next__", "__deallocate_cursor__",
+}
+
+// ansiJoinCursorOpKeywords — курсорные операции, которые не могут открывать
+// FROM-список таблиц: `fetch next from C into @a, @b` — FROM курсора.
+var ansiJoinCursorOpKeywords = []string{
+	"fetch", "open", "close", "deallocate", "__fetch_next__", "__deallocate_cursor__",
+}
+
+// ansiJoinLineStartsStatement проверяет, что строка (trim + lower) начинается
+// с ключевого слова начала оператора; следующий символ — не часть слова
+// (макро-литералы вида __DECLARE_CURSOR__(C) отделяются скобкой).
+func ansiJoinLineStartsStatement(trimmedLower string) bool {
+	for _, kw := range ansiJoinStatementStartKeywords {
+		if !strings.HasPrefix(trimmedLower, kw) {
+			continue
+		}
+		if len(trimmedLower) == len(kw) {
+			return true
+		}
+		if !isWordChar(trimmedLower[len(kw)]) {
+			return true
+		}
+	}
+	return false
+}
+
+// cursorOpPrecedesFrom сообщает, стоит ли курсорная операция раньше FROM
+// на строке (`fetch next from C into @a, @b`): такой FROM ссылается на
+// курсор, а не на таблицы, и регион FROM на нём не открывается.
+// @-переменные маскируются (длина сохраняется — позиции совпадают).
+func cursorOpPrecedesFrom(lower string, fromIdx int) bool {
+	masked := maskAtVarsPreservingLen(lower)
+	for _, kw := range ansiJoinCursorOpKeywords {
+		if pos := findKeywordPosition(masked, kw); pos >= 0 && pos < fromIdx {
+			return true
+		}
+	}
+	return false
+}
+
+// ansiJoinTerminatorAt проверяет терминатор FROM-части (словарь
+// fromClauseTerminators) в позиции pos строки masked: нижний регистр,
+// @-переменные замаскированы NUL с сохранением длины. `;` — терминатор
+// независимо от предыдущего символа (конец оператора: запятые после
+// `from tA t; select @x = 1, @y = 2` — не из FROM).
+func ansiJoinTerminatorAt(masked string, pos int) bool {
+	if masked[pos] == ';' {
+		return true
+	}
+	if pos > 0 && isWordChar(masked[pos-1]) {
+		return false
+	}
+	for _, kw := range fromClauseTerminators {
+		if keywordMatchAt(masked, pos, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runner) checkInsertRowLock(ctx context.Context, file *indexedFile) ([]Finding, error) {

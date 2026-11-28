@@ -800,6 +800,81 @@ func TestExtractTablesFromFromClause_NoPanicOnInvalidUTF8_UpdateBranch(t *testin
 	}
 }
 
+// TestExtractTablesFromFromClause_CursorBlock: курсорный блок после
+// cursor-select без WHERE — FROM заканчивается на open/fetch, а не «течёт»
+// через запятые fetch-списка (FP-семья bch_cls.sql).
+func TestExtractTablesFromFromClause_CursorBlock(t *testing.T) {
+	multiline := `  __DECLARE_CURSOR__(INSTR_CLASS)
+  select ClassType  ,
+         Classifier ,
+         Rubrika    ,
+         InstrBrief ,
+         DSMODULEID
+   from #Classes
+  M_ISOLAT
+
+  open INSTR_CLASS
+
+  fetch INSTR_CLASS into @ClassType  ,
+                         @Classifier ,
+                         @Rubrika    ,
+                         @InstrBrief ,
+                         @DSMODULEID
+  while __FETCH_STATUS__ = 0
+  begin
+    select @InstrumentID = 0,
+           @ClassifierID = 0
+  end
+  close INSTR_CLASS
+  __DEALLOCATE_CURSOR__(INSTR_CLASS)`
+
+	tables := extractTablesFromFromClause(multiline)
+	if len(tables) != 1 || normalizeIdentifier(tables[0].TableName) != "#classes" {
+		t.Fatalf("expected exactly one table #Classes from cursor block, got %#v", tables)
+	}
+
+	// Однострочная форма и __FETCH_NEXT__-макрос
+	oneline := "select x from #T M_ISOLAT open C fetch C into @a, @b"
+	tables = extractTablesFromFromClause(oneline)
+	if len(tables) != 1 || normalizeIdentifier(tables[0].TableName) != "#t" {
+		t.Fatalf("expected exactly one table #T, got %#v", tables)
+	}
+
+	fetchNext := "select x from #T M_ISOLAT\n__FETCH_NEXT__ C into @a, @b\nselect 1"
+	tables = extractTablesFromFromClause(fetchNext)
+	if len(tables) != 1 || normalizeIdentifier(tables[0].TableName) != "#t" {
+		t.Fatalf("expected exactly one table #T before __FETCH_NEXT__, got %#v", tables)
+	}
+}
+
+// TestExtractTablesFromFromClause_AtVarGuard: @-переменная в списке FROM —
+// артефакт парсинга fetch-списков, не таблица.
+func TestExtractTablesFromFromClause_AtVarGuard(t *testing.T) {
+	tables := extractTablesFromFromClause("select x from @t1, t2 where y = 1")
+	if len(tables) != 1 || normalizeIdentifier(tables[0].TableName) != "t2" {
+		t.Fatalf("expected only t2 (from @t1, t2), got %#v", tables)
+	}
+}
+
+// TestExtractTablesFromFromClause_BusinessLogLiteral: строковый литерал
+// лог-макроса вида M_BUSINESSLOG_CHECKPOINT('@x from @ProgNumber') не порождает
+// фантомных таблиц FROM.
+func TestExtractTablesFromFromClause_BusinessLogLiteral_NoPhantomTables(t *testing.T) {
+	// Единственный from — внутри литерала: таблиц нет вовсе
+	tables := extractTablesFromFromClause("M_BUSINESSLOG_CHECKPOINT('@EDNumber from @ProgNumber')")
+	if len(tables) != 0 {
+		t.Fatalf("expected no tables from literal-only statement, got %#v", tables)
+	}
+
+	// Реальный from + литерал лог-макроса в том же операторе: только реальная таблица
+	stmt := `select @EDNumber = EDNumber from tEDNumber M_NOLOCK_INDEX(XPKtEDNumber)
+M_BUSINESSLOG_CHECKPOINT('@EDNumber from @ProgNumber')`
+	tables = extractTablesFromFromClause(stmt)
+	if len(tables) != 1 || normalizeIdentifier(tables[0].TableName) != "tednumber" {
+		t.Fatalf("expected only tEDNumber, got %#v", tables)
+	}
+}
+
 func TestShouldKeepChosenIndexForPKJoin(t *testing.T) {
 	joinCols := map[string]struct{}{"ruleid": {}}
 
@@ -8543,5 +8618,290 @@ as
 			findings := runStatementsWithJoinsRequireAliases(t, tc.content)
 			assertFindingObjects(t, findings, tc.want...)
 		})
+	}
+}
+
+// TestCursorBlockRules_NoFalsePositives: курсорный блок по мотивам
+// fa-contracts/LoanBureau/bch_cls.sql (cursor-select без WHERE над #-таблицей,
+// open/fetch-into с comma-списком переменных, присваивающий select с запятыми
+// в теле цикла) не порождает findings трёх правил.
+func TestCursorBlockRules_NoFalsePositives(t *testing.T) {
+	content := `create procedure bch_Classes
+  @ClassType DSIDENTIFIER = null,
+  @CommentClass DSVARFULLNAME = null
+as
+begin
+  create table #Classes
+  (
+    ClassType  DSIDENTIFIER,
+    Classifier DSVARFULLNAME
+  )
+
+  __DECLARE_CURSOR__(INSTR_CLASS)
+  select ClassType  ,
+         Classifier ,
+         Rubrika
+   from #Classes
+  M_ISOLAT
+
+  open INSTR_CLASS
+
+  fetch INSTR_CLASS into @ClassType  ,
+                         @Classifier ,
+                         @Rubrika
+  while __FETCH_STATUS__ = 0
+  begin
+
+    select @InstrumentID = 0,
+           @ClassifierID = 0
+
+    select @InstrumentID = InstrumentID
+      from tInstrument M_NOLOCK_INDEX(XIE3tInstrument)
+     where DSModuleID  = @DSMODULEID
+       and TRIM(Brief) = TRIM(@INSTRBRIEF)
+    M_ISOLAT
+
+    __FETCH_NEXT__ INSTR_CLASS into @ClassType,
+                                    @Classifier,
+                                    @Rubrika
+  end
+  close INSTR_CLASS
+  __DEALLOCATE_CURSOR__(INSTR_CLASS)
+end`
+
+	file := newRuleTestFile(t, content)
+	runner := &Runner{}
+	runner.exec = newRuleTestExec(file.Path, content)
+
+	t.Run("tableFullScan", func(t *testing.T) {
+		findings, err := runner.checkTableFullScan(context.Background(), file)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected no findings on cursor block, got %#v", findings)
+		}
+	})
+
+	t.Run("forceOrder2Tbl", func(t *testing.T) {
+		findings, err := runner.checkForceOrder2Tbl(context.Background(), file)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected no findings on cursor block, got %#v", findings)
+		}
+	})
+
+	t.Run("ansiInJoin", func(t *testing.T) {
+		findings, err := runner.checkAnsiInJoin(context.Background(), file)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected no findings on cursor block, got %#v", findings)
+		}
+	})
+}
+
+// TestCursorBlockRules_PositiveControl: те же правила продолжают ловить
+// реальные дефекты рядом с курсорным блоком.
+func TestCursorBlockRules_PositiveControl(t *testing.T) {
+	// Кома-join в обычном select (не курсорном) и 2+ таблицы без M_FORCEORDER
+	content := `  __DECLARE_CURSOR__(C1)
+  select a, b from tContract, tInstrument where tContract.x = tInstrument.y
+
+  open C1
+  fetch C1 into @a, @b
+  close C1
+  __DEALLOCATE_CURSOR__(C1)`
+
+	file := newRuleTestFile(t, content)
+	runner := &Runner{}
+	runner.exec = newRuleTestExec(file.Path, content)
+
+	findings, err := runner.checkAnsiInJoin(context.Background(), file)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(findings) != 1 || normalizeIdentifier(findings[0].Object) != "tcontract" {
+		t.Fatalf("expected ansiInJoin finding on tContract comma join, got %#v", findings)
+	}
+
+	findings, err = runner.checkForceOrder2Tbl(context.Background(), file)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(findings) == 0 {
+		t.Fatalf("expected forceOrder2Tbl finding on 2 tables without M_FORCEORDER")
+	}
+
+	// Полный скан p-таблицы без хинтов и фильтра
+	fullScanContent := "  select a from pBigNoIndexTable"
+	fsFile := newRuleTestFile(t, fullScanContent)
+	fsRunner := &Runner{}
+	fsRunner.exec = newRuleTestExec(fsFile.Path, fullScanContent)
+
+	fsFindings, err := fsRunner.checkTableFullScan(context.Background(), fsFile)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(fsFindings) == 0 {
+		t.Fatalf("expected tableFullScan finding on unfiltered p-table")
+	}
+}
+
+// TestAnsiInJoin_CommaClasses — классы запятых из реального корпуса, которые
+// не относятся к FROM (patch_dml7_2_382/1882, patch_dml10_1_179,
+// REB_Credit_HM_Proc_CheckAim, matching.sql): список SELECT, SET/DECLARE,
+// присваивание select @a = 0, @b = 0, GROUP BY-хвост, fetch ... from C into.
+func TestAnsiInJoin_CommaClasses(t *testing.T) {
+	cases := []struct {
+		name          string
+		content       string
+		expectFinding bool
+	}{
+		{
+			name:          "select-list comma on from line",
+			content:       "select a, b, c from tOne where x = 1\n",
+			expectFinding: false,
+		},
+		{
+			name:          "group-by comma",
+			content:       "select a from tTwo group by b, c\n",
+			expectFinding: false,
+		},
+		{
+			name: "delete-from glued into insert-select-list (reb 381-391)",
+			content: `delete #AimPeriod
+  from #AimPeriod
+
+insert #AimPeriod
+select ContractID
+      ,ConsAimCntPeriodID
+      ,DateStart
+      ,DateEnd
+  from tConsAimCntPeriod M_NOLOCK_INDEX(XIEtConsAimCntPeriod)
+ where ContractID = @MaxContractID
+`,
+			expectFinding: false,
+		},
+		{
+			name: "update-from no where + next update set-list comma (patch_dml10_1_179)",
+			content: `update tBankProductCondition
+   set MCVInterestRateID = CVInterestRateID,
+       MCVInterestRateCoef = CVInterestRateCoef
+  from tBankProductCondition M_UPDLOCK_INDEX(0)
+
+update hBankProductCondition
+   set MCVInterestRateID = CVInterestRateID,
+       MCVInterestRateCoef = CVInterestRateCoef
+  from hBankProductCondition M_UPDLOCK_INDEX(0)
+`,
+			expectFinding: false,
+		},
+		{
+			name: "assignment select with open region (patch_dml7_2_382)",
+			content: `select @ID = min(ID)
+  from #ContractPatch382 M_NOLOCK_INDEX(XIE0ContractPatch382)
+
+select @MaxID = max(ID)
+  from #ContractPatch382 M_NOLOCK_INDEX(XIE0ContractPatch382)
+
+select @ID    = isNull(@ID, 0),
+       @MaxID = isNull(@MaxID, 0)
+
+while @ID < @MaxID
+begin
+  select @Step = @Step + 1
+end
+`,
+			expectFinding: false,
+		},
+		{
+			name: "declare comma with open region and fetch-from cursor (patch_dml7_2_1882)",
+			content: `__DECLARE_CURSOR__(cActionItem)
+  select Name, ParentName, ActionItemID from #CheckActionItem
+
+declare @Result           int,
+        @UserCount        int,
+        @MenuName         DSVARFULLNAME
+
+open cActionItem
+fetch next from cActionItem into @MenuName, @ParentMenuName, @ActionItemID
+
+while __FETCH_STATUS__ = 0
+begin
+  select @Result = 0
+end
+`,
+			expectFinding: false,
+		},
+		{
+			name:          "semicolon stops comma scan (I3: from + assignment one-liner)",
+			content:       "select x from tA t; select @x = 1, @y = 2\n",
+			expectFinding: false,
+		},
+		{
+			name:          "real comma join fires",
+			content:       "select a.x, b.y from tRealA a, tRealB b where a.id = b.id\n",
+			expectFinding: true,
+		},
+		{
+			name: "bch_cls cursor block no finding",
+			content: `__DECLARE_CURSOR__(bClasses)
+select c1, c2, c3
+  from #Classes
+M_ISOLAT
+open bClasses
+fetch bClasses into @a1, @a2, @a3
+while 1 = 1
+begin
+  select @x = 0, @y = 0
+end
+close bClasses
+__DEALLOCATE_CURSOR__ bClasses
+`,
+			expectFinding: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			file := newRuleTestFile(t, tc.content)
+			runner := &Runner{}
+			runner.exec = newRuleTestExec(file.Path, tc.content)
+
+			findings, err := runner.checkAnsiInJoin(context.Background(), file)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.expectFinding && len(findings) == 0 {
+				t.Fatalf("expected finding, got none")
+			}
+			if !tc.expectFinding && len(findings) > 0 {
+				for _, f := range findings {
+					t.Errorf("unexpected finding: line=%d object=%q", f.Line, f.Object)
+				}
+			}
+		})
+	}
+}
+
+// TestAnsiJoinLineStartsStatement_EndExcluded — `end` не считается началом
+// оператора: CASE…end может стоять отдельной строкой внутри JOIN…ON
+// (API_LN_Callback_RP.sql:225), закрытие FROM-региона на такой строке —
+// FN-риск; блочный end недостижим при открытом регионе (begin/while/if
+// закрывают раньше). Замечание I2 independent review.
+func TestAnsiJoinLineStartsStatement_EndExcluded(t *testing.T) {
+	for _, line := range []string{"end", "end ", "end;", "end -- comment", "endofsomething"} {
+		if ansiJoinLineStartsStatement(line) {
+			t.Errorf("line %q must not start a statement", line)
+		}
+	}
+	for _, line := range []string{"select x", "open c", "fetch next from c into @a, @b", "__declare_cursor__(c)"} {
+		if !ansiJoinLineStartsStatement(line) {
+			t.Errorf("line %q must start a statement", line)
+		}
 	}
 }

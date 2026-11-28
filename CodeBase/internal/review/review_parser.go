@@ -33,7 +33,13 @@ var (
 	reParserAliasFromJoinNoAlias = regexp.MustCompile(`(?is)\b(?:from|join)\s+([a-z_#][a-z0-9_#]*)(?:\s|$)`)
 
 	// statementBoundaryRegexes используются в hasStatementEnded.
-	reParserStmtBoundary = regexp.MustCompile(`(?i)([;]|\b(?:go|begin|if|while|declare|exec|execute|return)\b)`)
+	// Курсорные open/fetch/close/deallocate и макро-литералы Diasoft
+	// (__DECLARE_CURSOR__/__FETCH_NEXT__/__DEALLOCATE_CURSOR__) — операторы
+	// T-SQL: без них оператор перед курсорным блоком поглощает fetch-списки.
+	// \b-границы не накрывают макро-литералы сами по себе (_ — word-символ),
+	// поэтому они перечислены явно; @-переменные маскируются перед матчем
+	// (см. hasStatementEnded), иначе \bclose\b матчит @Close.
+	reParserStmtBoundary = regexp.MustCompile(`(?i)([;]|\b(?:go|begin|if|while|declare|exec|execute|return|open|fetch|close|deallocate)\b|\b__DECLARE_CURSOR__\b|\b__FETCH_NEXT__\b|\b__DEALLOCATE_CURSOR__\b)`)
 	reParserStmtEnd      = regexp.MustCompile(`(?i)^end(?:\s|;|$)`)
 	reParserBlockBegin   = regexp.MustCompile(`(?i)\b(begin|if|while|declare)\b`)
 	reParserSelectStart  = regexp.MustCompile(`(?i)^\s*select\b`)
@@ -1337,20 +1343,31 @@ func isCharWordBoundary(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ';' || ch == '(' || ch == ')' || ch == ',' || ch == '\x00'
 }
 
-// hasFromClauseEnded проверяет, закончился ли FROM clause
+// fromClauseTerminators — ключевые слова, закрывающие FROM-часть: SQL-клаузы
+// плюс операторы T-SQL, которые не могут встретиться внутри FROM. Словарь
+// зеркалит reParserStmtBoundary (границы оператора): курсорные open/fetch/
+// close/deallocate и макро-литералы не дают FROM «течь» через курсорный блок
+// (cursor-select без WHERE), M_ISOLAT/M_FORCEORDER — хинты, не терминаторы.
+var fromClauseTerminators = []string{
+	"where", "group by", "having", "order by", "union", "except", "intersect",
+	"open", "fetch", "close", "deallocate",
+	"while", "begin", "declare", "exec", "execute", "if", "return", "go",
+	"__declare_cursor__", "__fetch_next__", "__deallocate_cursor__",
+}
+
+// hasFromClauseEnded проверяет, закончился ли FROM clause.
+// Матчинг — по границам слова (findKeywordPosition), @-переменные маскируются:
+// `@Close` не закрывает FROM (@ — не word-символ, граница слова проходит и по нему).
 func hasFromClauseEnded(lowerLine string) bool {
-	keywords := []string{"where", "group by", "having", "order by", "union", "except", "intersect"}
-	for _, kw := range keywords {
-		if strings.Contains(lowerLine, " "+kw+" ") ||
-			strings.HasPrefix(lowerLine, kw+" ") ||
-			strings.HasSuffix(lowerLine, " "+kw) ||
-			lowerLine == kw {
-			return true
-		}
-	}
 	// Проверяем точку с запятой (конец запроса)
 	if strings.Contains(lowerLine, ";") {
 		return true
+	}
+	masked := reParserAtVar.ReplaceAllString(lowerLine, "@")
+	for _, kw := range fromClauseTerminators {
+		if findKeywordPosition(masked, kw) >= 0 {
+			return true
+		}
 	}
 	return false
 }
@@ -1402,7 +1419,11 @@ func hasStatementEnded(lower string, stmtBuffer []string) bool {
 	// Используем regex с границами слова, чтобы избежать ложных срабатываний на подстроках
 	// Например, "dependantinfo" содержит "end", но это не ключевое слово
 	// UNION не разрывает оператор - он часть составного оператора
-	if reParserStmtBoundary.MatchString(maskSingleQuotedStringContent(lower)) {
+	// @-переменные маскируются: `\bclose\b` матчит `@Close` (@ — не word-символ,
+	// граница слова проходит и по нему); `@@FETCH_STATUS`/`__FETCH_STATUS__` сами
+	// по себе не матчатся (за FETCH идёт word-символ, `\b` не проходит), маска
+	// дополнительно поглощает @-переменные целиком (см. D1)
+	if reParserStmtBoundary.MatchString(reParserAtVar.ReplaceAllString(maskSingleQuotedStringContent(lower), "@")) {
 		return true
 	}
 	trimmed := strings.TrimSpace(lower)
