@@ -2311,7 +2311,7 @@ func findInsertWithoutColumns(text string) []int {
 				continue
 			}
 
-			// Пропускаем whitespace и строчные комментарии перед (
+			// Пропускаем whitespace, строчные и блочные комментарии перед (
 			for {
 				for j < len(lower) && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r') {
 					j++
@@ -2320,6 +2320,19 @@ func findInsertWithoutColumns(text string) []int {
 					for j < len(lower) && lower[j] != '\n' {
 						j++
 					}
+					continue
+				}
+				if j+1 < len(lower) && lower[j] == '/' && lower[j+1] == '*' {
+					j += 2
+					for j < len(lower) {
+						if lower[j] == '*' && j+1 < len(lower) && lower[j+1] == '/' {
+							j += 2
+							break
+						}
+						j++
+					}
+					// Незакрытый /*: j доходит до конца текста, следующий
+					// токен не распознается — finding сохраняется (fail-safe)
 					continue
 				}
 				break

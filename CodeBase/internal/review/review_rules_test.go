@@ -3714,6 +3714,10 @@ func TestFindInsertWithoutColumns(t *testing.T) {
 		{name: "insert with bracketed name", text: "insert into [dbo].[t] (a) values (1)", want: 0},
 		{name: "insert no into with columns", text: "insert t (a) values (1)", want: 0},
 		{name: "insert no into no columns", text: "insert t values (1)", want: 1},
+		{name: "insert block comment before columns", text: "insert into t M_WITH_ROWLOCK /* исполнитель */ (a, b) values (1, 2)", want: 0},
+		{name: "insert block comment before select no columns", text: "insert into t M_WITH_ROWLOCK /* c */ select 1", want: 1},
+		{name: "insert multiline block comment before columns", text: "insert into t M_WITH_ROWLOCK /* комм\nентарий */ (a, b) select 1, 2", want: 0},
+		{name: "insert unclosed block comment failsafe", text: "insert into t M_WITH_ROWLOCK /* c (a, b) values (1)", want: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

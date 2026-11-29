@@ -218,6 +218,18 @@ func TestCheckUseSelectAll_Coverage(t *testing.T) {
 	})
 }
 
+func TestCheckTableHintExists_Coverage(t *testing.T) {
+	runner := &Runner{}
+	runFileRuleCases(t, runner, RuleTableHintExists, runner.checkTableHintExists, []ruleCase{
+		{name: "no hint", content: "select ID\nfrom tSource", wantCount: 1, wantLine: 1, wantObject: "tsource"},
+		{name: "forceseek hint allowed", content: "select @ID = t.ID\nfrom tTable t M_FORCESEEK_INDEX(XPKtTable)\nwhere t.ID = 1", wantCount: 0},
+		{name: "rowlock forceseek hint allowed", content: "select @ID = t.ID\nfrom tTable t M_ROWLOCK_FORCESEEK_INDEX(XPKtTable)\nwhere t.ID = 1", wantCount: 0},
+		{name: "updlock forceseek hint allowed", content: "select @ID = t.ID\nfrom tTable t M_UPDLOCK_FORCESEEK_INDEX(XPKtTable)\nwhere t.ID = 1", wantCount: 0},
+		{name: "unknown seek macro is finding", content: "select @ID = t.ID\nfrom tTable t M_UNKNOWN_SEEK_INDEX(XPKtTable)\nwhere t.ID = 1", wantCount: 1, wantLine: 1, wantObject: "ttable"},
+		{name: "known hint allowed", content: "select ID\nfrom tSource M_NOLOCK_INDEX(XPKtSource)", wantCount: 0},
+	})
+}
+
 func TestCheckIndexExistsInDB_Coverage(t *testing.T) {
 	cases := []ruleCase{
 		{name: "missing index", content: "select * from pT t M_NOLOCK_INDEX(XPK_missing) where t.SPID = 1", wantCount: 1, wantLine: 1},
