@@ -2972,6 +2972,21 @@ func findComparisonOperator(expr string) comparisonExpr {
 				if left == "" || right == "" {
 					return comparisonExpr{}
 				}
+				// Непарная закрывающая скобка в левом операнде — артефакт нарезки
+				// query-фрагмента (захвачено начало объемлющего выражения):
+				// валидного префикса нет, сравнение пропускаем.
+				if hasUnbalancedCloseParen(left) {
+					continue
+				}
+				// Правый операнд усекается на первой закрывающей скобке, не имеющей
+				// парной открывающей внутри операнда: текст за ней принадлежит
+				// объемлющему выражению (хвост огрызка фрагмента).
+				if idx := scanUnbalancedCloseParen(right); idx >= 0 {
+					right = strings.TrimSpace(right[:idx])
+					if right == "" {
+						return comparisonExpr{}
+					}
+				}
 				// Отбрасываем сравнения, где операнд содержит SQL-ключевые слова
 				// (join, on, where, from, select и т.д.) — это артефакт парсинга,
 				// когда WHERE/ON часть захватила соседние конструкции
@@ -2983,6 +2998,37 @@ func findComparisonOperator(expr string) comparisonExpr {
 		}
 	}
 	return comparisonExpr{}
+}
+
+// scanUnbalancedCloseParen возвращает индекс первой закрывающей скобки, не
+// имеющей парной открывающей внутри текста (уводящей глубину в минус), или -1,
+// если такой скобки нет. Строковые литералы пропускаются (как и при поиске
+// оператора): скобка внутри '...' границей операнда не является.
+func scanUnbalancedCloseParen(s string) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\'':
+			i++
+			for i < len(s) && s[i] != '\'' {
+				i++
+			}
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// hasUnbalancedCloseParen сообщает, содержит ли текст закрывающую скобку,
+// не имеющую парной открывающей внутри него (признак огрызка query-фрагмента).
+func hasUnbalancedCloseParen(s string) bool {
+	return scanUnbalancedCloseParen(s) >= 0
 }
 
 // extractCaseWhenConditions извлекает WHEN-условия из CASE ... END конструкций.

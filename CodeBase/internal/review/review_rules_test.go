@@ -6148,6 +6148,147 @@ begin
 	}
 }
 
+func TestCheckDiffTypesComparison_UnbalancedParenGluedTail_EquivalentTypes(t *testing.T) {
+	// Воспроизведение FP build 1730 на Cons_MainGridSelect.sql (строки 198-213):
+	// пустые строки разрезали UPDATE на фрагменты, и WHERE-часть огрызка,
+	// начинающегося с "else 0", склеена с хвостом SET-выражения
+	// "…@DateCurrent), 0) + case when @DelayTerm = 1 then 0 else 1 end".
+	// Типы операндов эквивалентны (DSOPERDAY vs DSOPERDAY) — finding не формируется:
+	// правый операнд усечён на первой непарной закрывающей скобке до @DateCurrent.
+	content := `create proc TestProc
+as
+begin
+  declare @DateCurrent DSOPERDAY
+  declare @DelayTerm DSINT
+
+  update pConsMainGridSelect set
+    DelayTerm =
+      isnull((select case
+                      when gc1.Flag = 1
+                        then 1
+
+                      else 0
+                    end
+               from tConsGraceContent gc1
+              where gc1.ContractID = 5
+                and gc1.GracePeriodDateStart <= @DateCurrent), 0)
+             + case
+                 when @DelayTerm = 1 then 0
+                 else 1
+               end
+
+    from pConsMainGridSelect p
+   where p.SPID = @@spid
+end
+`
+	r := &Runner{colTypeCache: map[string]string{
+		"tconsgracecontent|graceperioddatestart": "DSOPERDAY",
+	}}
+	parser := sqlparser.NewParser()
+	parsed, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+
+	tmpFile, err := os.CreateTemp("", "test_diff_types_glued_*.sql")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+	if _, err := tmpFile.WriteString(content); err != nil {
+		t.Fatalf("failed to write to temp file: %v", err)
+	}
+	tmpFile.Close()
+
+	r.exec = &reviewExecContext{filePath: normalizePath(tmpFile.Name()), content: []byte(content), lines: strings.Split(content, "\n"), macroResult: replaceMacros(content)}
+	defer func() { r.exec = nil }()
+
+	findings, err := r.checkDiffTypesComparison(context.Background(), parsed, &indexedFile{Path: tmpFile.Name(), DsProductID: 1})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("expected 0 findings for equivalent types, got %d: %v", len(findings), findings)
+	}
+}
+
+func TestCheckDiffTypesComparison_UnbalancedParenGluedTail_DiffTypes(t *testing.T) {
+	// Нарезка как в тесте EquivalentTypes, но тип @DateCurrent (DSINT_KEY, группа int)
+	// не совпадает с типом колонки (DSOPERDAY, группа datetime): finding формируется
+	// с усечённым правым операндом @DateCurrent (хвост "), 0) + case … end" операндом
+	// не является).
+	content := `create proc TestProc
+as
+begin
+  declare @DateCurrent DSINT_KEY
+  declare @DelayTerm DSINT
+
+  update pConsMainGridSelect set
+    DelayTerm =
+      isnull((select case
+                      when gc1.Flag = 1
+                        then 1
+
+                      else 0
+                    end
+               from tConsGraceContent gc1
+              where gc1.ContractID = 5
+                and gc1.GracePeriodDateStart <= @DateCurrent), 0)
+             + case
+                 when @DelayTerm = 1 then 0
+                 else 1
+               end
+
+    from pConsMainGridSelect p
+   where p.SPID = @@spid
+end
+`
+	r := &Runner{colTypeCache: map[string]string{
+		"tconsgracecontent|graceperioddatestart": "DSOPERDAY",
+	}}
+	parser := sqlparser.NewParser()
+	parsed, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+
+	tmpFile, err := os.CreateTemp("", "test_diff_types_glued2_*.sql")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+	if _, err := tmpFile.WriteString(content); err != nil {
+		t.Fatalf("failed to write to temp file: %v", err)
+	}
+	tmpFile.Close()
+
+	r.exec = &reviewExecContext{filePath: normalizePath(tmpFile.Name()), content: []byte(content), lines: strings.Split(content, "\n"), macroResult: replaceMacros(content)}
+	defer func() { r.exec = nil }()
+
+	findings, err := r.checkDiffTypesComparison(context.Background(), parsed, &indexedFile{Path: tmpFile.Name(), DsProductID: 1})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d: %v", len(findings), findings)
+	}
+	if findings[0].Rule != RuleDiffTypesComparison {
+		t.Fatalf("expected RuleDiffTypesComparison, got %s", findings[0].Rule)
+	}
+	if findings[0].Severity != SeverityPostgreReq {
+		t.Fatalf("expected SeverityPostgreReq, got %d", findings[0].Severity)
+	}
+	expectedObject := "gc1.GracePeriodDateStart <= @DateCurrent"
+	if findings[0].Object != expectedObject {
+		t.Fatalf("expected object %q (truncated right operand), got %q", expectedObject, findings[0].Object)
+	}
+	// Якорь: после усечения правый операнд однострочный, findComparisonLineOffset
+	// находит строку фактического сравнения (17), а не строку старта фрагмента (15)
+	if findings[0].Line != 17 {
+		t.Fatalf("expected line 17 (comparison line), got %d", findings[0].Line)
+	}
+}
+
 func TestCheckUsageVarInSameSelect_CrossRef_Finding(t *testing.T) {
 	content := `create proc TestProc
 as
@@ -7368,6 +7509,80 @@ func TestFindComparisonOperator_AcceptsCleanComparison(t *testing.T) {
 	}
 	if strings.TrimSpace(cmp.right) != "c.InstrumentID" {
 		t.Fatalf("expected right 'c.InstrumentID', got %q", cmp.right)
+	}
+}
+
+func TestFindComparisonOperator_TruncatesRightAtUnbalancedCloseParen(t *testing.T) {
+	// Огрызок фрагмента: хвост SET-выражения приклеен к последнему условию WHERE.
+	// Правый операнд усекается на первой непарной закрывающей скобке.
+	expr := `gc1.GracePeriodDateStart <= @DateCurrent), 0) + case when @DelayTerm = 1 then 0 else 1 end`
+	cmp := findComparisonOperator(expr)
+	if cmp.op != "<=" {
+		t.Fatalf("expected op '<=', got %q", cmp.op)
+	}
+	if strings.TrimSpace(cmp.left) != "gc1.GracePeriodDateStart" {
+		t.Fatalf("expected left 'gc1.GracePeriodDateStart', got %q", cmp.left)
+	}
+	if strings.TrimSpace(cmp.right) != "@DateCurrent" {
+		t.Fatalf("expected right truncated to '@DateCurrent', got %q", cmp.right)
+	}
+}
+
+func TestFindComparisonOperator_KeepsBalancedParensInRight(t *testing.T) {
+	cmp := findComparisonOperator("x > isnull(y, 0)")
+	if cmp.op != ">" {
+		t.Fatalf("expected op '>', got %q", cmp.op)
+	}
+	if strings.TrimSpace(cmp.right) != "isnull(y, 0)" {
+		t.Fatalf("expected right 'isnull(y, 0)' (balanced parens not truncated), got %q", cmp.right)
+	}
+}
+
+func TestFindComparisonOperator_LiteralParenInRightNotBoundary(t *testing.T) {
+	cmp := findComparisonOperator("x = f(')')")
+	if cmp.op != "=" {
+		t.Fatalf("expected op '=', got %q", cmp.op)
+	}
+	if strings.TrimSpace(cmp.right) != "f(')')" {
+		t.Fatalf("expected right \"f(')')\" (paren inside literal is not a boundary), got %q", cmp.right)
+	}
+}
+
+func TestFindComparisonOperator_LiteralParenInLeftNotBoundary(t *testing.T) {
+	// Литерал на top-level (сканер операторов пропускает литералы только на
+	// нулевой глубине скобок): ')' внутри литерала не является границей
+	// левого операнда.
+	cmp := findComparisonOperator("'ab)cd' = @x")
+	if cmp.op != "=" {
+		t.Fatalf("expected op '=', got %q", cmp.op)
+	}
+	if strings.TrimSpace(cmp.left) != "'ab)cd'" {
+		t.Fatalf("expected left \"'ab)cd'\" (paren inside literal is not a boundary), got %q", cmp.left)
+	}
+}
+
+func TestFindComparisonOperator_RejectsUnbalancedCloseInLeft(t *testing.T) {
+	// Огрызок: левый операнд захватил начало объемлющего выражения (непарная ')').
+	cmp := findComparisonOperator("0) + 1 = @x")
+	if cmp.op != "" {
+		t.Fatalf("should reject comparison with unbalanced ')' in left operand, got op=%q left=%q right=%q", cmp.op, cmp.left, cmp.right)
+	}
+}
+
+func TestFindComparisonOperator_EmptyRightAfterTruncation(t *testing.T) {
+	cmp := findComparisonOperator("x <= ), 0)")
+	if cmp.op != "" {
+		t.Fatalf("should reject comparison with empty right operand after truncation, got op=%q left=%q right=%q", cmp.op, cmp.left, cmp.right)
+	}
+}
+
+func TestExtractComparisons_TruncatesGluedTail(t *testing.T) {
+	cmps := extractComparisons("gc1.GracePeriodDateStart <= @DateCurrent), 0) + case when @DelayTerm = 1 then 0 else 1 end")
+	if len(cmps) != 1 {
+		t.Fatalf("expected 1 comparison, got %d", len(cmps))
+	}
+	if cmps[0].op != "<=" || strings.TrimSpace(cmps[0].right) != "@DateCurrent" {
+		t.Fatalf("unexpected comparison: %+v", cmps[0])
 	}
 }
 

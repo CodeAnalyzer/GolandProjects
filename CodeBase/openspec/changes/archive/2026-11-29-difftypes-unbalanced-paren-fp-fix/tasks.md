@@ -1,0 +1,24 @@
+## 1. Baseline корпуса (запускается первым, до правок)
+
+- [x] 1.1 Немедленно запустить baseline-прогон текущим exe (build 1730) по `D:\GITHUB\GolandProjects\FA\fa-contracts\Consumer\SERVER` (3783 .sql, режим каталога как в предыдущих приёмках) с `--rules diffTypesComparison`; выгрузку положить в `Tests\Temp` в отдельный файл (вход для диффа). Прогон долгий (полный корпус > 90 мин; `diffTypesComparison` — самая тяжёлая проверка) — не дожидаться завершения, параллельно выполнять группы 2–3; запуск до пересборки гарантирует exe build 1730 (правки исходников на собранный бинарь не влияют). По завершении зафиксировать множество findings (file, rule, line, object) и агрегаты.
+
+## 2. Guard скобочного баланса в findComparisonOperator
+
+- [x] 2.1 Реализовать в `internal/review/review_parser.go` пост-обработку операндов в `findComparisonOperator` (после вычисления `left`/`right`, до `containsSQLStatementKeyword`): скан правого операнда со счётчиком глубины скобок с пропуском строковых литералов — усечение на первой `)`, переводящей глубину в минус (скобка не включается, затем TrimSpace; пустой операнд → `comparisonExpr{}`); скан левого операнда с тем же пропуском строковых литералов — уход глубины в минус → `continue` цикла операторов. Проверка: `go test ./internal/review/ -run 'TestFindComparisonOperator|TestExtractComparisons'` — существующие кейсы зелёные и не сместились.
+- [x] 2.2 Убедиться, что усечённые операнды проходят дальше по конвейеру правила (`isLiteralArg`, fast-path двух `@var`, `resolveArgType`, дедуп-ключ `seen`, Object finding'а) без изменения поведения для сбалансированных операндов: `go test ./internal/review/ -run 'TestCheckDiffTypesComparison'` — зелёный.
+
+## 3. Тесты
+
+- [x] 3.1 Расширить unit-тесты `TestFindComparisonOperator_*` / `TestExtractComparisons_*` (`internal/review/review_rules_test.go`, блок :6998–7036 и :7350–7371): усечение правого операнда с хвостом `), 0) + case when @V = 1 then 0 else 1 end`; сбалансированные скобки (`x > isnull(y, 0)`) не усекаются; закрывающая скобка в строковом литерале границей не является — и в правом операнде (`x = f(')')`), и в левом на top-level (`'ab)cd' = @x`; исходная форма `f(')') = @x` недостижима сканером операторов — литералы пропускаются им только на нулевой глубине скобок, review_parser.go:2951–2953, quirk зафиксирован в `Bug-reports/BUG-diffTypesComparison-string-literal-not-skipped-inside-parens-20261129.md`); непарная `)` в левом операнде → пустой результат; пустой правый операнд после усечения (`x <= ), 0)`) → пустой результат. Проверка: `go test ./internal/review/ -run 'TestFindComparisonOperator|TestExtractComparisons'`.
+- [x] 3.2 Добавить интеграционный тест правила (review_rules_test.go, по образцу `TestCheckDiffTypesComparison_AnchorWithGluedMacro` :6098): многострочный фрагмент-огрызок из `Cons_MainGridSelect.sql` (строки 198–213, QueryText как в индексе) — при эквивалентных типах finding не формируется; при несовпадающих — формируется с усечённым правым операндом `@DateCurrent` в Object. Проверка: `go test ./internal/review/ -run 'TestCheckDiffTypesComparison'`.
+- [x] 3.3 Полный прогон пакета: `go test ./internal/review/` — зелёный (включая `TestCheckDiffTypesComparison_NegativeCoverage` :1073).
+
+## 4. After-прогон и дифф корпуса
+
+- [x] 4.1 Bump buildNumber в `cmd/root.go`, пересборка `go build`; старый бинарь сохранить как `CodeBase_<old>.exe` (свап залоченного exe — через Rename-Item; работает и при ещё идущем baseline-прогоне).
+- [x] 4.2 After-прогон новым exe теми же параметрами, выгрузка в отдельный файл (baseline не перетирается); допустимо запускать параллельно с ещё не завершённым baseline (БД read-only, список файлов тот же, выходные файлы разные). По завершении обоих прогонов — сопоставление с baseline по идентичности `(file, rule, left, op)` (не по сырым ключам `(file, rule, line, object)` — усечение меняет `right`/`line` одного finding'а). Допустимо: (а) удаления — каждый разобран как FP скобочной формы (по Object — непарная закрывающая скобка); (б) усечение того же finding'а — `right_after` строгий префикс `right_before` при неизменных `left`/`op`, line сдвинулась на строку сравнения (тип-пара проверяется вручную — различие реальное); (в) снятие маскировки — новый finding там, где baseline-правый операнд был нерезолвимым хвостом той же формы (проверить реальное различие типов). Стоп: добавление/изменение без префикс-соотношения операндов, изменение `left`, изменение `op` — остановиться и локализовать.
+- [x] 4.3 Spot-контроль: `codebase review D:\GITHUB\GolandProjects\FA\fa-contracts\Consumer\SERVER\Consumer\Cons_MainGridSelect.sql --rules diffTypesComparison` → 0 findings; контрольный повтор финальным exe — побайтово идентичен.
+
+## 5. Финализация
+
+- [x] 5.1 `openspec validate difftypes-unbalanced-paren-fp-fix --strict` — valid; все задачи закрыты; изменение готово к ревью и архивации.
