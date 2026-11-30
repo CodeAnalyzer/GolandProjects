@@ -2835,6 +2835,17 @@ func extractOnClauses(queryText string) []string {
 	return result
 }
 
+// skipStringLiteral пропускает строковый литерал, начинающийся с кавычки в
+// позиции i, и возвращает индекс закрывающей кавычки. Для незакрытого литерала
+// возвращает len(s). Предусловие: s[i] == '\''.
+func skipStringLiteral(s string, i int) int {
+	i++
+	for i < len(s) && s[i] != '\'' {
+		i++
+	}
+	return i
+}
+
 // extractComparisons разбивает выражение на подусловия по AND/OR (top-level)
 // и для каждого находит оператор сравнения на top-level (вне скобок).
 // Если подусловие заключено в скобки и не содержит top-level оператора,
@@ -2859,7 +2870,16 @@ func extractComparisons(expr string) []comparisonExpr {
 			// Проверяем что внешние скобки охватывают всё выражение
 			depth := 0
 			allMatched := true
-			for i, ch := range trimmed {
+			// Байтовый цикл (не range по рунам): '(' , ')' и '\'' — ASCII, а
+			// UTF-8 continuation-байты (0x80–0xBF) с ними не конфликтуют, поэтому
+			// поведение прежней итерации по рунам сохраняется. Строковые литералы
+			// пропускаются: ')' внутри '...' не роняет глубину скобок.
+			for i := 0; i < len(trimmed); i++ {
+				ch := trimmed[i]
+				if ch == '\'' {
+					i = skipStringLiteral(trimmed, i)
+					continue
+				}
 				if ch == '(' {
 					depth++
 				} else if ch == ')' {
@@ -2888,6 +2908,13 @@ func splitByAndOr(expr string) []string {
 
 	for i := 0; i < len(lower); i++ {
 		ch := lower[i]
+		// Пропускаем строковые литералы: and/or и скобки внутри '...' не режут
+		// выражение и не меняют глубину скобок. Индексы lower совпадают с expr
+		// (ToLower сохраняет длину байтов для ASCII).
+		if ch == '\'' {
+			i = skipStringLiteral(lower, i)
+			continue
+		}
 		if ch == '(' {
 			depth++
 		} else if ch == ')' && depth > 0 {
@@ -2929,6 +2956,15 @@ func findComparisonOperator(expr string) comparisonExpr {
 
 	for i := 0; i < len(expr); i++ {
 		ch := expr[i]
+
+		// Пропускаем строковые литералы при любой глубине скобок — до инкремента
+		// depth от '(' и до CASE/END-проверок: скобки и слова case/end внутри
+		// '...' не влияют на счётчики глубины и границами не являются.
+		if ch == '\'' {
+			i = skipStringLiteral(expr, i)
+			continue
+		}
+
 		if ch == '(' {
 			depth++
 			continue
@@ -2949,15 +2985,6 @@ func findComparisonOperator(expr string) comparisonExpr {
 		}
 
 		if depth > 0 || caseDepth > 0 {
-			continue
-		}
-
-		// Пропускаем строковые литералы
-		if ch == '\'' {
-			i++
-			for i < len(expr) && expr[i] != '\'' {
-				i++
-			}
 			continue
 		}
 

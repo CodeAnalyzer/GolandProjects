@@ -1,11 +1,10 @@
-package cmd
+package reviewsvc
 
 import (
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -20,12 +19,12 @@ func TestReadReviewFileList(t *testing.T) {
 		t.Fatalf("write list: %v", err)
 	}
 
-	got, err := readReviewFileList(path)
+	got, err := ReadReviewFileList(path)
 	if err != nil {
-		t.Fatalf("readReviewFileList: %v", err)
+		t.Fatalf("ReadReviewFileList: %v", err)
 	}
 	want := []string{"a.sql", "b.sql"}
-	if !reflect.DeepEqual(got, want) {
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("paths = %#v, want %#v", got, want)
 	}
 }
@@ -36,15 +35,15 @@ func TestReadReviewFileList_EmptyAndMissing(t *testing.T) {
 	if err := os.WriteFile(empty, []byte("# only comments\n\n"), 0o644); err != nil {
 		t.Fatalf("write empty list: %v", err)
 	}
-	got, err := readReviewFileList(empty)
+	got, err := ReadReviewFileList(empty)
 	if err != nil {
-		t.Fatalf("readReviewFileList(empty): %v", err)
+		t.Fatalf("ReadReviewFileList(empty): %v", err)
 	}
 	if len(got) != 0 {
 		t.Fatalf("paths = %#v, want empty", got)
 	}
 
-	if _, err := readReviewFileList(filepath.Join(dir, "missing.txt")); err == nil {
+	if _, err := ReadReviewFileList(filepath.Join(dir, "missing.txt")); err == nil {
 		t.Fatal("expected error for missing list file")
 	}
 }
@@ -86,12 +85,12 @@ func TestNewReviewBatchResponse_PartialSuccess(t *testing.T) {
 		},
 	}
 
-	resp := newReviewBatchResponse(result, []string{"useSelectAll"}, review.SeverityFineCode)
+	resp := NewReviewBatchResponse(result, []string{"useSelectAll"}, review.SeverityFineCode)
 	if resp.Success {
 		t.Fatal("Success = true, want false")
 	}
-	if resp.Mode != "batch" || resp.Command != "review" {
-		t.Fatalf("mode/command = %q/%q", resp.Mode, resp.Command)
+	if resp.Mode != "batch" || resp.Command != "review" || resp.FormatVersion != "1.0" {
+		t.Fatalf("mode/command/format_version = %q/%q/%q", resp.Mode, resp.Command, resp.FormatVersion)
 	}
 	if resp.Count != 1 || len(resp.Items) != 1 {
 		t.Fatalf("count/items = %d/%d, want 1/1", resp.Count, len(resp.Items))
@@ -102,10 +101,13 @@ func TestNewReviewBatchResponse_PartialSuccess(t *testing.T) {
 	if len(resp.Files.Results) != 2 || resp.Files.Results[1].Error == nil || resp.Files.Results[1].Error.Code != "not_indexed" {
 		t.Fatalf("results = %#v", resp.Files.Results)
 	}
+	if len(resp.Meta.Rules) != 1 || resp.Meta.Rules[0] != "useSelectAll" || resp.Meta.MinSeverity != review.SeverityFineCode {
+		t.Fatalf("meta = %#v", resp.Meta)
+	}
 }
 
 func TestNewReviewBatchResponse_NilSlicesBecomeEmptyArrays(t *testing.T) {
-	resp := newReviewBatchResponse(&review.BatchResult{}, nil, review.SeverityFineCode)
+	resp := NewReviewBatchResponse(&review.BatchResult{}, nil, review.SeverityFineCode)
 	if resp.Items == nil {
 		t.Fatal("Items is nil, want empty slice")
 	}
@@ -121,26 +123,18 @@ func TestNewReviewBatchResponse_NilSlicesBecomeEmptyArrays(t *testing.T) {
 	}
 }
 
-func TestWriteReviewBatchResponseSingleDocument(t *testing.T) {
-	file, err := os.CreateTemp(t.TempDir(), "review-*.json")
-	if err != nil {
-		t.Fatalf("create temp: %v", err)
-	}
-	defer file.Close()
-
-	resp := newReviewBatchResponse(&review.BatchResult{
+func TestNewReviewBatchResponse_SingleJSONDocument(t *testing.T) {
+	resp := NewReviewBatchResponse(&review.BatchResult{
 		Total:     1,
 		Succeeded: 1,
 		Files:     []review.BatchFileResult{{File: "A.sql", Status: "ok"}},
 	}, nil, review.SeverityFineCode)
-	if err := writeJSON(file, resp); err != nil {
-		t.Fatalf("writeJSON: %v", err)
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		t.Fatalf("seek: %v", err)
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
 	}
 
-	decoder := json.NewDecoder(file)
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
 	var first map[string]any
 	if err := decoder.Decode(&first); err != nil {
 		t.Fatalf("decode first document: %v", err)
@@ -148,5 +142,57 @@ func TestWriteReviewBatchResponseSingleDocument(t *testing.T) {
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
 		t.Fatalf("expected exactly one JSON document, second decode = %v", err)
+	}
+}
+
+// TestBuildOptions_NormalizesMinSeverity — нормализация min_severity:
+// отсутствует/0/отрицательное → SeverityFineCode, явное положительное
+// сохраняется; rules нормализуются в meta как есть.
+func TestBuildOptions_NormalizesMinSeverity(t *testing.T) {
+	cases := []struct {
+		input    int
+		expected int
+	}{
+		{0, review.SeverityFineCode},
+		{-5, review.SeverityFineCode},
+		{1, 1},
+		{2, 2},
+		{3, review.SeverityFineCode},
+	}
+	for _, c := range cases {
+		opts, raw, err := BuildOptions([]string{"useSelectAll"}, c.input, 0)
+		if err != nil {
+			t.Fatalf("BuildOptions(min=%d): %v", c.input, err)
+		}
+		if opts.MinSeverity != c.expected {
+			t.Fatalf("BuildOptions(min=%d).MinSeverity = %d, want %d", c.input, opts.MinSeverity, c.expected)
+		}
+		if len(raw) != 1 || raw[0] != "useSelectAll" {
+			t.Fatalf("raw = %#v", raw)
+		}
+	}
+
+	opts, raw, err := BuildOptions(nil, 0, 0)
+	if err != nil {
+		t.Fatalf("BuildOptions(nil): %v", err)
+	}
+	if opts.Rules != nil || raw != nil {
+		t.Fatalf("nil rules must stay nil: %#v %#v", opts.Rules, raw)
+	}
+}
+
+func TestBuildOptions_InvalidRule(t *testing.T) {
+	if _, _, err := BuildOptions([]string{"noSuchRule"}, 0, 0); err == nil {
+		t.Fatal("expected error for unknown rule")
+	}
+}
+
+func TestBuildOptions_DsinfoID(t *testing.T) {
+	opts, _, err := BuildOptions(nil, 0, 42)
+	if err != nil {
+		t.Fatalf("BuildOptions: %v", err)
+	}
+	if opts.DsinfoID != 42 {
+		t.Fatalf("opts.DsinfoID = %d, want 42", opts.DsinfoID)
 	}
 }

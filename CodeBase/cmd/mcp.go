@@ -16,7 +16,7 @@ Use --profile to register only a subset of tools (reduces tools/list response si
   --profile=query   - base + query tools (~45)
   --profile=rti     - base + RTI tools (~21)
   --profile=trc     - base + TRC tools (~21)
-  --profile=review  - base + review tools (~10)
+  --profile=review  - base + review tools (~11)
 Without --profile, all tools are registered (default behavior).
 Base tools (all profiles): ping, health, stats, read_more, dsinfo_* (parse, list, show, delete, use).`,
 	RunE: func(cmd *cobra.Command, args []string) error {

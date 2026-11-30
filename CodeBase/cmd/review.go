@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -16,19 +15,14 @@ import (
 	"github.com/spf13/cobra"
 )
 
-type reviewResponseMeta struct {
-	Rules       []string `json:"rules,omitempty"`
-	MinSeverity int      `json:"min_severity,omitempty"`
-}
-
 type reviewSuccessResponse struct {
-	Success       bool               `json:"success"`
-	FormatVersion string             `json:"format_version"`
-	Command       string             `json:"command"`
-	Count         int                `json:"count"`
-	Items         []review.Finding   `json:"items"`
-	Summary       review.Summary     `json:"summary"`
-	Meta          reviewResponseMeta `json:"meta"`
+	Success       bool                   `json:"success"`
+	FormatVersion string                 `json:"format_version"`
+	Command       string                 `json:"command"`
+	Count         int                    `json:"count"`
+	Items         []review.Finding       `json:"items"`
+	Summary       review.Summary         `json:"summary"`
+	Meta          reviewsvc.ResponseMeta `json:"meta"`
 }
 
 type reviewErrorResponse struct {
@@ -36,25 +30,6 @@ type reviewErrorResponse struct {
 	FormatVersion string         `json:"format_version"`
 	Command       string         `json:"command"`
 	Error         queryErrorBody `json:"error"`
-}
-
-type reviewBatchFiles struct {
-	Total     int                      `json:"total"`
-	Succeeded int                      `json:"succeeded"`
-	Failed    int                      `json:"failed"`
-	Results   []review.BatchFileResult `json:"results"`
-}
-
-type reviewBatchSuccessResponse struct {
-	Success       bool               `json:"success"`
-	FormatVersion string             `json:"format_version"`
-	Command       string             `json:"command"`
-	Mode          string             `json:"mode"`
-	Count         int                `json:"count"`
-	Items         []review.Finding   `json:"items"`
-	Summary       review.Summary     `json:"summary"`
-	Files         reviewBatchFiles   `json:"files"`
-	Meta          reviewResponseMeta `json:"meta"`
 }
 
 var (
@@ -80,7 +55,7 @@ var reviewCmd = &cobra.Command{
 			if len(args) > 0 {
 				return fmt.Errorf("%w: positional file path cannot be used with --files", errs.ErrInvalidArguments)
 			}
-			paths, err := readReviewFileList(reviewFilesRaw)
+			paths, err := reviewsvc.ReadReviewFileList(reviewFilesRaw)
 			if err != nil {
 				return fmt.Errorf("%w: %v", errs.ErrInvalidArguments, err)
 			}
@@ -124,7 +99,7 @@ func executeReviewSingle(ctx context.Context, filePath string, opts review.Optio
 			Count:         len(result.Findings),
 			Items:         result.Findings,
 			Summary:       result.Summary,
-			Meta: reviewResponseMeta{
+			Meta: reviewsvc.ResponseMeta{
 				Rules:       rawRules,
 				MinSeverity: opts.MinSeverity,
 			},
@@ -159,7 +134,7 @@ func executeReviewBatch(ctx context.Context, paths []string, opts review.Options
 	}
 
 	if reviewOutputJSON {
-		response := newReviewBatchResponse(result, rawRules, opts.MinSeverity)
+		response := reviewsvc.NewReviewBatchResponse(result, rawRules, opts.MinSeverity)
 		if err := writeJSON(os.Stdout, response); err != nil {
 			return err
 		}
@@ -172,36 +147,6 @@ func executeReviewBatch(ctx context.Context, paths []string, opts review.Options
 		return fmt.Errorf("%w: %d file(s) failed", errs.ErrAlreadyReported, result.Failed)
 	}
 	return nil
-}
-
-func newReviewBatchResponse(result *review.BatchResult, rawRules []string, minSeverity int) reviewBatchSuccessResponse {
-	items := result.Findings
-	if items == nil {
-		items = []review.Finding{}
-	}
-	results := result.Files
-	if results == nil {
-		results = []review.BatchFileResult{}
-	}
-	return reviewBatchSuccessResponse{
-		Success:       result.Failed == 0,
-		FormatVersion: "1.0",
-		Command:       "review",
-		Mode:          "batch",
-		Count:         len(items),
-		Items:         items,
-		Summary:       result.Summary,
-		Files: reviewBatchFiles{
-			Total:     result.Total,
-			Succeeded: result.Succeeded,
-			Failed:    result.Failed,
-			Results:   results,
-		},
-		Meta: reviewResponseMeta{
-			Rules:       rawRules,
-			MinSeverity: minSeverity,
-		},
-	}
 }
 
 func printReviewFile(filePath string, result *review.Result) {
@@ -230,20 +175,15 @@ func printReviewBatchFile(file review.BatchFileResult, result *review.Result) {
 }
 
 func buildReviewOptions(rawRules string, minSeverity int, dsinfoID int64) (review.Options, []string, error) {
-	rules, raw, err := parseReviewRules(rawRules)
-	if err != nil {
-		return review.Options{}, nil, err
-	}
-	if minSeverity <= 0 {
-		minSeverity = review.SeverityFineCode
-	}
-	return review.Options{Rules: rules, MinSeverity: minSeverity, DsinfoID: dsinfoID}, raw, nil
+	return reviewsvc.BuildOptions(splitReviewRulesArg(rawRules), minSeverity, dsinfoID)
 }
 
-func parseReviewRules(raw string) ([]review.RuleID, []string, error) {
+// splitReviewRulesArg разбивает CLI-строку правил "a,b,c" в список частей
+// (пробелы обрезаются, пустые пропускаются; nil для пустой строки).
+func splitReviewRulesArg(raw string) []string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return nil, nil, nil
+		return nil
 	}
 	parts := strings.Split(trimmed, ",")
 	rawParts := make([]string, 0, len(parts))
@@ -253,11 +193,10 @@ func parseReviewRules(raw string) ([]review.RuleID, []string, error) {
 			rawParts = append(rawParts, s)
 		}
 	}
-	rules, err := review.ValidateRuleIDs(rawParts)
-	if err != nil {
-		return nil, nil, err
+	if len(rawParts) == 0 {
+		return nil
 	}
-	return rules, rawParts, nil
+	return rawParts
 }
 
 func writeReviewErrorResponse(err error) error {
@@ -271,60 +210,6 @@ func writeReviewErrorResponse(err error) error {
 		},
 	}
 	return writeJSON(os.Stdout, response)
-}
-
-// readReviewFileList читает список путей (UTF-8, один путь на строку).
-// Пустые строки и #-комментарии игнорируются, парные кавычки снимаются,
-// дубликаты схлопываются с сохранением порядка первого вхождения.
-func readReviewFileList(path string) ([]string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("read file list %s: %w", path, err)
-	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	seen := make(map[string]struct{})
-	paths := make([]string, 0)
-	first := true
-	for scanner.Scan() {
-		line := scanner.Text()
-		if first {
-			line = strings.TrimPrefix(line, "\ufeff")
-			first = false
-		}
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		line = trimPairedQuotes(line)
-		if line == "" {
-			continue
-		}
-		// Дедуп согласован с индексным lookup'ом (LOWER(path)): регистр и
-		// сепараторы Windows/Linux не должны давать две проверки одного файла.
-		key := strings.ToLower(filepath.ToSlash(line))
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		paths = append(paths, line)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read file list %s: %w", path, err)
-	}
-	return paths, nil
-}
-
-func trimPairedQuotes(value string) string {
-	if len(value) < 2 {
-		return value
-	}
-	if value[0] == value[len(value)-1] && (value[0] == '"' || value[0] == '\'') {
-		return strings.TrimSpace(value[1 : len(value)-1])
-	}
-	return value
 }
 
 func isReviewJSONMode(args []string) bool {

@@ -138,7 +138,7 @@ parse_timeout_sec = 300  # Таймаут MCP codebase_trc_parse (0 = без т�
 pagination_chunk_size = 8000
 pagination_ttl = "15m"
 query_timeout_sec = 30    # Таймаут для query-инструментов (0 = без таймаута)
-review_timeout_sec = 120  # Таймаут для codebase_review_sql (0 = без таймаута)
+review_timeout_sec = 120  # Таймаут для codebase_review_sql; для codebase_review_sql_batch — review_timeout_sec × N (0 = без таймаута)
 warmup_enabled = true     # Фоновый прогрев кэшей при старте MCP (default: true)
 warmup_timeout_sec = 60   # Общий таймаут пачки warm-up проб (0 = без таймаута)
 ```
@@ -1196,7 +1196,8 @@ codebase review --files list.txt --rules truncTbl --min-severity 1 --json
 - `items` — плоский массив findings успешных файлов в порядке списка; каждый finding содержит `file` — индексный путь, как в одиночном режиме;
 - `results[].file` — нормализованный путь (`normalizePath`) в том виде, в каком путь передан в списке;
 - `success=false` при `failed > 0`; findings успешных файлов всё равно включаются в `items`;
-- одиночный `review <файл> --json` и MCP `codebase_review_sql` не меняются — поля `mode`/`files` в их ответах отсутствуют.
+- одиночный `review <файл> --json` и MCP `codebase_review_sql` не меняются — поля `mode`/`files` в их ответах отсутствуют;
+- пакетный режим доступен и в MCP: инструмент `codebase_review_sql_batch` (см. «MCP режим») использует тот же файл-список и записывает тот же конверт в файл `output_path`.
 
 ### MCP режим (stdio JSON-RPC)
 
@@ -1214,7 +1215,7 @@ codebase mcp
 
 #### Профили инструментов (--profile)
 
-Флаг `--profile` позволяет зарегистрировать только подмножество инструментов, релевантное профилю. Без флага регистрируются все 70 инструментов (текущее поведение). Это решает проблему обрезки `tools/list` response некоторыми IDE MCP-клиентами при превышении лимита размера JSON-RPC сообщения.
+Флаг `--profile` позволяет зарегистрировать только подмножество инструментов, релевантное профилю. Без флага регистрируются все 71 инструменты (текущее поведение). Это решает проблему обрезки `tools/list` response некоторыми IDE MCP-клиентами при превышении лимита размера JSON-RPC сообщения.
 
 ```bash
 codebase mcp --profile=query
@@ -1227,11 +1228,11 @@ codebase mcp --profile=review
 
 | Профиль | Инструментов | Размер `tools/list` | Описание |
 |---------|-------------|---------------------|----------|
-| (без флага) | 70 | ~50 KB | Все инструменты |
+| (без флага) | 71 | ~50 KB | Все инструменты |
 | `query` | 45 | ~26 KB | Базовые + query инструменты (включая spec) |
 | `rti` | 21 | ~13 KB | Базовые + RTI инструменты |
 | `trc` | 21 | ~16 KB | Базовые + TRC инструменты |
-| `review` | 10 | ~7 KB | Базовые + review инструмент |
+| `review` | 11 | ~7 KB | Базовые + review инструменты |
 
 Базовые инструменты (`codebase_ping`, `codebase_health`, `codebase_stats`, `codebase_read_more` и пять `dsinfo_*`) доступны во всех профилях.
 
@@ -1268,7 +1269,8 @@ profile=<name> tool=<name> args=<аргументы> duration=<d> duration_ms=<m
 - `codebase.health` — проверка готовности БД и индекса
 - `codebase.stats` — статистика индекса
 - `codebase.query.*` для всех query-подкоманд CLI (включая spec-запросы); инструменты, выбирающие копию сущности, принимают `dsinfo_id`
-- `codebase_review_sql` — статический анализ SQL-файла (review rules); одиночный файл — пакетный режим `--files` доступен только в CLI
+- `codebase_review_sql` — статический анализ SQL-файла (review rules); один файл за вызов
+- `codebase_review_sql_batch` — пакетный review по файлу-списку: параметр `files` (путь к списку, формат идентичен CLI `--files`), результат — полный batch-конверт в файле `output_path` (обязательный; UTF-8, pretty, перезапись; родительский каталог обязан существовать); инлайн-ответ малый — только счётчики и агрегаты (`total`, `succeeded`, `failed`, `findings`, `by_rule`, `by_severity`, `output_file`), findings в ответе отсутствуют (читаются из output-файла), пагинация не применяется; ошибки отдельных файлов — данные (`failed`, `success=false` в файле), а не tool-error; tool-error — только операционные сбои (нет/пуст список, не записался output, таймаут, БД); параметры `rules`/`min_severity`/`dsinfo_id` — семантика `codebase_review_sql`; таймаут вызова — `review_timeout_sec × N` (N — файлов списка), для корпусов на тысячи файлов рекомендуется CLI `review --files`
 - `codebase_read_more` — пагинация MCP-ответов
 - `dsinfo_*` — управление профилями DiasoftSystemInfo (см. таблицу ниже)
 
@@ -1400,11 +1402,12 @@ warmup_timeout_sec = 60
 | Инструмент | Источник таймаута | По умолчанию |
 |------------|-------------------|--------------|
 | `codebase_review_sql` | `[mcp] review_timeout_sec` | 120 сек |
+| `codebase_review_sql_batch` | `[mcp] review_timeout_sec` × N (N — файлов в списке; вычисляется в handler после чтения списка) | 120 сек × N |
 | `codebase_trc_parse` | `[trc] parse_timeout_sec` | 300 сек |
 | `codebase_rti_parse` | `[rti] parse_timeout_sec` | 300 сек |
 | Остальные инструменты | `[mcp] query_timeout_sec` | 30 сек |
 
-Значение `0` отключает таймаут для соответствующей группы. Отдельные `parse_timeout_sec` для RTI и TRC позволяют задать увеличенный таймаут для тяжёлых операций парсинга, не влияя на query-инструменты.
+Значение `0` отключает таймаут для соответствующей группы. Отдельные `parse_timeout_sec` для RTI и TRC позволяют задать увеличенный таймаут для тяжёлых операций парсинга, не влияя на query-инструменты. Для `codebase_review_sql_batch` таймаут зависит от аргументов вызова: N известно только после чтения файла-списка, поэтому `context.WithTimeout` применяется внутри handler'а (статическая обёртка для этого инструмента отключена — иначе default-ветка дала бы `query_timeout_sec`).
 
 #### Warm-up probe при старте
 

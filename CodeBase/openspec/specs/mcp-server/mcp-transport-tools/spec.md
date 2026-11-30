@@ -238,6 +238,70 @@ Array-параметры SHALL приниматься только массив�
 - **THEN** ветки чужих продуктов разрешаются по профилю 3
 - **AND** ветка продукта проверяемого файла берётся из файла
 
+### Requirement: Пакетный review через MCP
+
+Система SHALL предоставлять MCP-инструмент `codebase_review_sql_batch` для пакетного статического review SQL-файлов (профиль `review`). Инструмент SHALL принимать обязательные параметры `files` (путь к файлу-списку путей SQL-файлов) и `output_path` (путь выходного файла) и необязательные `rules`, `min_severity`, `dsinfo_id` с семантикой, идентичной `codebase_review_sql`. Список файлов SHALL читаться по правилам CLI `--files` (см. `review/batch-review`): UTF-8, по одному пути на строку, пустые строки и `#`-комментарии игнорируются, парные кавычки снимаются, дубликаты схлопываются; отсутствующий или пустой список SHALL приводить к ошибке вызова.
+
+Результат SHALL записываться в `output_path` как JSON-конверт CLI пакетного режима (UTF-8, pretty-print, завершающий перевод строки) со всеми полями пакетного ответа: `success`, `format_version`, `command="review"`, `mode="batch"`, `count`, `items`, `summary`, `files`, `meta`. Существующий файл по `output_path` MUST перезаписываться целиком; отсутствие родительского каталога SHALL приводить к ошибке вызова. Сам ответ инструмента SHALL быть малым и содержать только счётчики и агрегаты: `total`, `succeeded`, `failed`, `findings` (суммарное число), `by_rule`, `by_severity`, `output_file` — без массива findings и без применения пагинации.
+
+Ошибки отдельных файлов (`failed > 0`) SHALL отражаться в счётчиках инлайн-ответа и в output-файле (`success=false`, `files.failed > 0`) и SHALL NOT приводить к ошибке tool-вызова. Ошибкой tool-вызова SHALL считаться только операционный сбой: отсутствие или пустота файла-списка, невозможность записи `output_path`, отмена по таймауту или контексту, недоступность БД. Таймаут вызова определяется по формуле `review_timeout_sec × N` (см. требование «Таймауты tool-вызовов»).
+
+#### Scenario: Пакетный вызов через MCP
+
+- **GIVEN** запущенный MCP-сервер, файл-список из двух проиндексированных SQL-файлов и путь `output_path`
+- **WHEN** вызывается `codebase_review_sql_batch` с `files` и `output_path`
+- **THEN** выходной файл содержит JSON-конверт с `mode="batch"`, `files.total=2` и findings обоих файлов
+- **AND** ответ инструмента содержит `total`, `succeeded`, `failed`, `findings`, `by_rule`, `by_severity`, `output_file` и не содержит массива findings
+
+#### Scenario: Частичный успех не ломает вызов
+
+- **GIVEN** файл-список из двух файлов, один из которых не проиндексирован
+- **WHEN** вызывается `codebase_review_sql_batch`
+- **THEN** вызов завершается обычным ответом с `failed=1` и `succeeded=1`
+- **AND** в выходном файле `success=false`, `files.results` содержит элемент со `status="error"` и `error.code`
+- **AND** findings успешного файла включены в `items` выходного файла
+
+#### Scenario: Пустой список — ошибка вызова
+
+- **GIVEN** файл-список существует, но не содержит ни одного пути
+- **WHEN** вызывается `codebase_review_sql_batch`
+- **THEN** возвращена ошибка вызова об пустом списке
+- **AND** выходной файл по `output_path` не создаётся
+
+#### Scenario: Отсутствующий файл-список
+
+- **GIVEN** путь в `files` не существует
+- **WHEN** вызывается `codebase_review_sql_batch`
+- **THEN** возвращена ошибка вызова с описанием отсутствия файла-списка
+
+#### Scenario: Перезапись существующего output_path
+
+- **GIVEN** по `output_path` уже существует файл со старым содержимым
+- **WHEN** вызывается `codebase_review_sql_batch` с новым списком
+- **THEN** файл перезаписан новым конвертом целиком
+- **AND** старое содержимое не сохраняется
+
+#### Scenario: Отсутствует родительский каталог output_path
+
+- **GIVEN** родительский каталог пути `output_path` не существует
+- **WHEN** вызывается `codebase_review_sql_batch`
+- **THEN** возвращена ошибка вызова о невозможности записи
+- **AND** проверка файлов не запускается
+
+#### Scenario: Профиль review регистрирует оба review-инструмента
+
+- **GIVEN** MCP-сервер запущен с `--profile=review`
+- **WHEN** клиент запрашивает `tools/list`
+- **THEN** в списке присутствуют `codebase_review_sql` и `codebase_review_sql_batch` плюс базовые инструменты
+- **AND** query, rti, trc инструменты отсутствуют
+
+#### Scenario: Пакетный review с dsinfo_id
+
+- **GIVEN** профиль 3 и файл-список из SQL-файлов продукта `fa-contracts`
+- **WHEN** вызывается `codebase_review_sql_batch` с `files`, `output_path` и `dsinfo_id = 3`
+- **THEN** ветки чужих продуктов разрешаются по профилю 3 для всех файлов пакета
+- **AND** ответ не содержит `warnings` о ветках
+
 ### Requirement: Контракт формата MCP vs CLI
 
 Система SHALL возвращать через MCP-инструменты чистые доменные данные (например `{ "count": N, "items": [...] }`), а через CLI — JSON envelope (`success`, `format_version`, `command`, `meta`, ...).
@@ -276,6 +340,7 @@ Array-параметры SHALL приниматься только массив�
 Система SHALL применять per-tool таймаут через `context.WithTimeout` поверх контекста запроса. Таймаут определяется по имени инструмента:
 
 - `codebase_review_sql` — `review_timeout_sec` из секции `[mcp]` (по умолчанию 120с)
+- `codebase_review_sql_batch` — `review_timeout_sec × N`, где N — число уникальных файлов после разбора списка; таймаут зависит от аргументов вызова, поэтому вычисляется и применяется внутри handler'а после чтения файла-списка (при `review_timeout_sec = 0` ограничение не применяется)
 - `codebase_trc_parse` — `parse_timeout_sec` из секции `[trc]` (по умолчанию 300с)
 - `codebase_rti_parse` — `parse_timeout_sec` из секции `[rti]` (по умолчанию 300с)
 - Все остальные инструменты — `query_timeout_sec` из секции `[mcp]` (по умолчанию 30с)
@@ -293,6 +358,19 @@ Array-параметры SHALL приниматься только массив�
 - **GIVEN** запущенный MCP-сервер и `review_timeout_sec = 120`
 - **WHEN** вызывается `codebase_review_sql` и обработка занимает дольше 120 секунд
 - **THEN** контекст отменён, инструмент возвращает structured JSON-ошибку
+
+#### Scenario: Таймаут пакетного review растёт с числом файлов
+
+- **GIVEN** запущенный MCP-сервер и `review_timeout_sec = 120`, файл-список из 10 файлов
+- **WHEN** вызывается `codebase_review_sql_batch`
+- **THEN** на вызов выделяется бюджет 1200 секунд
+- **AND** при обработке дольше бюджета контекст отменён и инструмент возвращает structured JSON-ошибку
+
+#### Scenario: Таймаут пакетного review отключён
+
+- **GIVEN** конфигурация с `[mcp] review_timeout_sec = 0`
+- **WHEN** вызывается `codebase_review_sql_batch` с любым списком
+- **THEN** ограничение времени на вызов не применяется
 
 #### Scenario: TRC parse укладывается в таймаут
 
@@ -413,7 +491,7 @@ Array-параметры SHALL приниматься только массив�
 
 - **GIVEN** сконфигурированный проект с БД
 - **WHEN** выполняется `codebase mcp --profile=review`
-- **THEN** MCP-сервер регистрирует только базовые + review инструмент
+- **THEN** MCP-сервер регистрирует только базовые + review инструменты
 - **AND** `tools/list` response не содержит query, rti, trc инструменты
 
 #### Scenario: Неизвестный профиль
@@ -557,7 +635,7 @@ MCP-инструменты, выполняющие выбор копии сущ�
 SHALL принимать необязательный параметр `dsinfo_id` (целое число) — контекст
 профиля развёртывания с семантикой `dsinfo-analysis/dsinfo-resolution`:
 entity/API/retcode/desc/symbol query-инструменты, rti/trc-инструменты с
-enrichment и `codebase_review_sql` (для DB-lookup'ов чужих продуктов).
+enrichment, `codebase_review_sql` и `codebase_review_sql_batch` (для DB-lookup'ов чужих продуктов).
 Инструменты, не выполняющие выбор копии
 (`codebase_query_callers`, `codebase_query_relations`,
 `codebase_query_inspect`, spec-инструменты), а также `dsinfo_*`
@@ -600,6 +678,7 @@ enrichment и `codebase_review_sql` (для DB-lookup'ов чужих проду
 
 - `internal/mcp/server.go` — `RunStdio`, `registerSDKCoreTools` (обёртка handler-а с таймаутом и логированием), `logMCPToolCall`, `formatToolArgs`, `sdkToolPagedResult`, `decodeSDKToolArgs`
 - `internal/mcp/registry.go` — registry всех MCP tools (query, RTI, TRC, review, health, stats), `toolHandler(ctx, args)` сигнатура, `buildToolRegistryForProfile`, `profileToolSets`, `ValidProfiles`
+- `internal/mcp/review_batch.go` — handler MCP-инструмента `codebase_review_sql_batch` (файловый ввод/вывод, динамический таймаут `review_timeout_sec × N`)
 - `internal/mcp/tools.go` — вспомогательные типы для tool definitions
 - `internal/mcp/types.go` — внутренние типы MCP
 - `cmd/mcp.go` — CLI command `mcp`, конструирование logger для `RunStdio`

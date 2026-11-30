@@ -6289,6 +6289,125 @@ end
 	}
 }
 
+func TestCheckDiffTypesComparison_LiteralParenInLeftOperand(t *testing.T) {
+	// Литерал со скобкой в левом операнде (аргумент-литерал вызова функции):
+	// ')' внутри '...' не скрывает оператор сравнения. Контроперанд нелитеральный
+	// (литеральный отсекался бы isLiteralArg), поэтому finding формируется, а левый
+	// операнд сохранён целиком.
+	content := `create proc TestProc
+as
+begin
+  select a.SPID
+    from tA a
+   inner join tB b on isnull(a.Col, 'abc)def') = b.NumCol
+end
+`
+	parsed, err := sqlparser.NewParser().ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	file := newRuleTestFile(t, content)
+	r := &Runner{
+		colTypeCache: map[string]string{
+			"ta|col":    "DSDATETIME",
+			"tb|numcol": "DSINT",
+		},
+		macroTypeCache: map[string]string{"isnull": ""},
+	}
+	r.exec = newRuleTestExec(file.Path, content)
+	defer func() { r.exec = nil }()
+
+	findings, err := r.checkDiffTypesComparison(context.Background(), parsed, file)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertRuleFindings(t, RuleDiffTypesComparison, ruleCase{
+		name:       "literal paren in left operand",
+		wantCount:  1,
+		wantLine:   6,
+		wantObject: "isnull(a.Col, 'abc)def') = b.NumCol",
+	}, findings)
+}
+
+func TestCheckDiffTypesComparison_ParenConditionLiteralParen(t *testing.T) {
+	// Скобочное условие со скобкой в литерале: ')' внутри '...' не препятствует
+	// скобочной рекурсии внутрь условия. Сравнение с числовым литералом
+	// (a.Col1 = 5) маскируется isLiteralArg, соседнее — даёт finding.
+	content := `create proc TestProc
+as
+begin
+  select a.Col1
+    from tA a
+   inner join tB b on a.Id = b.Id
+   where (a.Col1 = 5 and a.Col2 = isnull(b.Col, ')'))
+end
+`
+	parsed, err := sqlparser.NewParser().ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	file := newRuleTestFile(t, content)
+	r := &Runner{
+		colTypeCache: map[string]string{
+			"ta|col2": "DSDATETIME",
+			"tb|col":  "DSINT",
+		},
+		macroTypeCache: map[string]string{"isnull": ""},
+	}
+	r.exec = newRuleTestExec(file.Path, content)
+	defer func() { r.exec = nil }()
+
+	findings, err := r.checkDiffTypesComparison(context.Background(), parsed, file)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertRuleFindings(t, RuleDiffTypesComparison, ruleCase{
+		name:       "paren condition with literal paren",
+		wantCount:  1,
+		wantLine:   7,
+		wantObject: "a.Col2 = isnull(b.Col, ')')",
+	}, findings)
+}
+
+func TestCheckDiffTypesComparison_AndInsideLiteral(t *testing.T) {
+	// 'and' и '(' внутри строкового литерала не разрезают и не сливают условие:
+	// сравнение с литеральным операндом — одно сравнение (finding не формируется),
+	// а следующее за ним сравнение извлекается и даёт finding.
+	content := `create proc TestProc
+as
+begin
+  select a.TxtCol
+    from tA a
+   inner join tB b on a.Id = b.Id
+   where a.TxtCol = 'msg (x and y' and b.NumCol = b.OtherCol
+end
+`
+	parsed, err := sqlparser.NewParser().ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	file := newRuleTestFile(t, content)
+	r := &Runner{
+		colTypeCache: map[string]string{
+			"tb|numcol":   "DSINT",
+			"tb|othercol": "DSDATETIME",
+		},
+	}
+	r.exec = newRuleTestExec(file.Path, content)
+	defer func() { r.exec = nil }()
+
+	findings, err := r.checkDiffTypesComparison(context.Background(), parsed, file)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertRuleFindings(t, RuleDiffTypesComparison, ruleCase{
+		name:       "and inside literal",
+		wantCount:  1,
+		wantLine:   7,
+		wantObject: "b.NumCol = b.OtherCol",
+	}, findings)
+}
+
 func TestCheckUsageVarInSameSelect_CrossRef_Finding(t *testing.T) {
 	content := `create proc TestProc
 as
@@ -7583,6 +7702,86 @@ func TestExtractComparisons_TruncatesGluedTail(t *testing.T) {
 	}
 	if cmps[0].op != "<=" || strings.TrimSpace(cmps[0].right) != "@DateCurrent" {
 		t.Fatalf("unexpected comparison: %+v", cmps[0])
+	}
+}
+
+func TestFindComparisonOperator_LiteralParenInLeftFunctionCall(t *testing.T) {
+	// Литерал с ')' внутри вызова функции левее оператора: ')' внутри '...'
+	// не уводит depth в 0, оператор находится, левый операнд сохранён целиком.
+	cmp := findComparisonOperator("f(')') = @x")
+	if cmp.op != "=" {
+		t.Fatalf("expected op '=', got %q", cmp.op)
+	}
+	if strings.TrimSpace(cmp.left) != "f(')')" {
+		t.Fatalf("expected left \"f(')')\", got %q", cmp.left)
+	}
+}
+
+func TestFindComparisonOperator_LiteralParenInLeftFunctionArg(t *testing.T) {
+	cmp := findComparisonOperator("isnull(x, 'abc)def') = 5")
+	if cmp.op != "=" {
+		t.Fatalf("expected op '=', got %q", cmp.op)
+	}
+	if strings.TrimSpace(cmp.left) != "isnull(x, 'abc)def')" {
+		t.Fatalf("expected left \"isnull(x, 'abc)def')\", got %q", cmp.left)
+	}
+}
+
+func TestFindComparisonOperator_LiteralOpenParenInLeft(t *testing.T) {
+	// Плюсовая форма порчи depth: '(' внутри литерала не оставляет depth > 0,
+	// из-за которого оператор навсегда считался бы «внутри скобок».
+	cmp := findComparisonOperator("g('(') = @x")
+	if cmp.op != "=" {
+		t.Fatalf("expected op '=', got %q", cmp.op)
+	}
+	if strings.TrimSpace(cmp.left) != "g('(')" {
+		t.Fatalf("expected left \"g('(')\", got %q", cmp.left)
+	}
+}
+
+func TestSplitByAndOr_AndInsideLiteral(t *testing.T) {
+	// 'and' внутри '...' не режет выражение на огрызки.
+	parts := splitByAndOr("a = 'x and y'")
+	if len(parts) != 1 {
+		t.Fatalf("expected 1 part (no split inside literal), got %d: %v", len(parts), parts)
+	}
+}
+
+func TestSplitByAndOr_NoRegressionParenLiteral(t *testing.T) {
+	// ')' внутри литерала не роняет depth преждевременно: разрезы по реальным
+	// top-level 'and' сохраняются (три фрагмента).
+	parts := splitByAndOr("a = 1 and b = f(')') and c = 2")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 parts, got %d: %v", len(parts), parts)
+	}
+}
+
+func TestExtractComparisons_ParenLiteralInsideOuterParens(t *testing.T) {
+	// ')' внутри литерала не роняет depth unwrap-цикла: внешние скобки
+	// охватывают всё выражение, рекурсия внутрь выполняется.
+	cmps := extractComparisons("(x = 'a)')")
+	if len(cmps) != 1 {
+		t.Fatalf("expected 1 comparison, got %d: %v", len(cmps), cmps)
+	}
+	if cmps[0].op != "=" {
+		t.Fatalf("expected op '=', got %q", cmps[0].op)
+	}
+}
+
+func TestExtractComparisons_ParenLiteralInsideOuterParensAnd(t *testing.T) {
+	cmps := extractComparisons("(a = 1 and b = f(')'))")
+	if len(cmps) != 2 {
+		t.Fatalf("expected 2 comparisons, got %d: %v", len(cmps), cmps)
+	}
+}
+
+func TestExtractComparisons_WholeLiteralRightOperand(t *testing.T) {
+	cmps := extractComparisons("a = 'x and y' and b = 2")
+	if len(cmps) != 2 {
+		t.Fatalf("expected 2 comparisons, got %d: %v", len(cmps), cmps)
+	}
+	if strings.TrimSpace(cmps[0].right) != "'x and y'" {
+		t.Fatalf("expected first right operand \"'x and y'\", got %q", cmps[0].right)
 	}
 }
 

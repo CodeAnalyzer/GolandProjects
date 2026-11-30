@@ -121,12 +121,34 @@ func timeoutForTool(toolName string, cfg *config.Config) time.Duration {
 	switch toolName {
 	case "codebase_review_sql":
 		timeout = secOrDefault(cfg.MCP.ReviewTimeoutSec, 120)
+	case "codebase_review_sql_batch":
+		// Динамический таймаут review_timeout_sec × N применяется внутри
+		// handler'а после чтения файла-списка; статическая обёртка отключена
+		// (default-ветка дала бы query_timeout_sec = 30с и обрезала пакет).
+		timeout = 0
 	case "codebase_trc_parse":
 		timeout = secOrDefault(cfg.TRC.ParseTimeoutSec, 300)
 	case "codebase_rti_parse":
 		timeout = secOrDefault(cfg.RTI.ParseTimeoutSec, 300)
 	}
 	return time.Duration(timeout) * time.Second
+}
+
+// reviewBatchTimeout вычисляет динамический таймаут пакетного review:
+// review_timeout_sec × files (files — число уникальных файлов после разбора
+// списка). Явный 0 (или nil с последующей явной настройкой) — без ограничения.
+func reviewBatchTimeout(cfg *config.Config, files int) time.Duration {
+	if files <= 0 {
+		return 0
+	}
+	sec := 120
+	if cfg != nil {
+		sec = secOrDefault(cfg.MCP.ReviewTimeoutSec, 120)
+	}
+	if sec <= 0 {
+		return 0
+	}
+	return time.Duration(sec) * time.Duration(files) * time.Second
 }
 
 // secOrDefault разрешает опциональный таймаут-параметр конфигурации:

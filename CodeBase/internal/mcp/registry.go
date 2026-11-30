@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/codebase/internal/config"
 	"github.com/codebase/internal/dsinfosvc"
 	"github.com/codebase/internal/query"
 	"github.com/codebase/internal/querysvc"
@@ -242,9 +243,10 @@ var trcTools = map[string]bool{
 	"codebase_trc_prune":              true,
 }
 
-// reviewTools — codebase_review_sql инструмент.
+// reviewTools — codebase_review_sql и codebase_review_sql_batch инструменты.
 var reviewTools = map[string]bool{
-	"codebase_review_sql": true,
+	"codebase_review_sql":       true,
+	"codebase_review_sql_batch": true,
 }
 
 // specTools — codebase_query_spec_* инструменты.
@@ -397,6 +399,82 @@ func buildToolRegistry(db *store.DB) map[string]registeredTool {
 					return reviewsvc.ExecuteWithCtx(ctx, db, filePath, opts, nil)
 				}
 				return reviewsvc.Execute(filePath, opts, nil)
+			},
+		},
+		"codebase_review_sql_batch": {
+			Definition: toolDefinition{
+				Name: "codebase_review_sql_batch",
+				Description: "Run static analysis (lint) checks on a batch of SQL files (.sql or .h) listed in a file. " +
+					"'files' is a path to the file list: UTF-8, one SQL file path per line; empty lines and # comments ignored; paired quotes trimmed; duplicates collapsed. " +
+					"The full batch JSON envelope (success, format_version, command, mode=\"batch\", count, items, summary, files, meta — CLI review --files compatible) is written to 'output_path' as UTF-8 pretty-printed JSON; an existing file is overwritten; the parent directory must exist. " +
+					"Per-file errors are reported as data (failed counter, status=\"error\" in files.results), not as tool errors. " +
+					"The tool response is small: total, succeeded, failed, findings (count), by_rule, by_severity, output_file — findings are NOT returned inline, read the output file for them. " +
+					"Call timeout scales as review_timeout_sec × number of files in the list; for corpora of thousands of files prefer CLI 'review --files'. " +
+					"Available rule IDs: " + review.RuleListString() + ". Omit rules to run all enabled rules.",
+				InputSchema: reviewBatchSchema(),
+			},
+			Handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
+				filesPath, err := requiredString(args, "files")
+				if err != nil {
+					return nil, err
+				}
+				outputPath, err := requiredString(args, "output_path")
+				if err != nil {
+					return nil, err
+				}
+				rulesRaw, err := optionalStringSlice(args, "rules")
+				if err != nil {
+					return nil, err
+				}
+				minSeverity, err := optionalInt(args, "min_severity")
+				if err != nil {
+					return nil, err
+				}
+				dsinfoID, err := optionalInt(args, "dsinfo_id")
+				if err != nil {
+					return nil, err
+				}
+
+				paths, err := reviewsvc.ReadReviewFileList(filesPath)
+				if err != nil {
+					return nil, fmt.Errorf("read file list: %v", err)
+				}
+				if len(paths) == 0 {
+					return nil, fmt.Errorf("file list is empty: %s", filesPath)
+				}
+				if err := ensureReviewBatchOutputDir(outputPath); err != nil {
+					return nil, err
+				}
+
+				// Динамический таймаут: review_timeout_sec × N (N — файлов
+				// после разбора списка); 0 — без ограничения. Статическая
+				// обёртка timeoutForTool для этого инструмента отключена.
+				if timeout := reviewBatchTimeout(config.Get(), len(paths)); timeout > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, timeout)
+					defer cancel()
+				}
+
+				opts, rawRules, err := reviewsvc.BuildOptions(rulesRaw, minSeverity, int64(dsinfoID))
+				if err != nil {
+					return nil, err
+				}
+
+				var result *review.BatchResult
+				if db != nil {
+					result, err = reviewsvc.ExecuteBatchWithCtx(ctx, db, paths, opts, review.BatchHooks{})
+				} else {
+					result, err = reviewsvc.ExecuteBatchCtx(ctx, paths, opts, review.BatchHooks{})
+				}
+				if err != nil {
+					return nil, err
+				}
+
+				envelope := reviewsvc.NewReviewBatchResponse(result, rawRules, opts.MinSeverity)
+				if err := writeReviewBatchOutput(outputPath, envelope); err != nil {
+					return nil, fmt.Errorf("write output %s: %v", outputPath, err)
+				}
+				return buildReviewBatchInline(result, outputPath), nil
 			},
 		},
 		"codebase_query_symbol": {
