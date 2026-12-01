@@ -107,7 +107,7 @@ func (idx *Indexer) runInitPipeline(ctx context.Context, rootPath string, parall
 	collector.Add(func(stats *model.ScanStats) { stats.Stage = "" })
 
 	includePatterns, excludePatterns := idx.walkerPatterns()
-	walker := fswalk.NewWalker(rootPath, includePatterns, excludePatterns)
+	walker := fswalk.NewWalker(rootPath, rootPath, includePatterns, excludePatterns)
 	walkStart := time.Now()
 	filesCh, errsCh := walker.WalkParallelCtx(ctx, parallel)
 
@@ -203,14 +203,24 @@ func (idx *Indexer) UpdateCtx(ctx context.Context, rootPath string, onlyModified
 // UpdateCtxStartedAt — вариант UpdateCtx с внешней точкой отсчёта
 // подготовительного окна: cmd передаёт время ДО InitSchema/NewDB, чтобы
 // разовое применение миграций схемы атрибутировалось в PrepMiscMs
-// (change update-startup-visibility).
+// (change update-startup-visibility). Полный скоуп (весь rootPath).
 func (idx *Indexer) UpdateCtxStartedAt(ctx context.Context, rootPath string, onlyModified bool, parallel int, prepStartedAt time.Time) (*model.ScanStats, error) {
-	// --modified=false = полная пересборка индекса кодовой базы: сброс таблиц
-	// (RTI/TRC-сессии, история scan_runs и schema_migrations сохраняются),
-	// удаление LSA-sidecar и делегация в init-пайплайн. Update-ветка ниже —
-	// только для инкрементального режима (--modified=true).
+	return idx.UpdateScopedStartedAt(ctx, rootPath, FullWalkScope(), onlyModified, parallel, prepStartedAt)
+}
+
+// UpdateScopedStartedAt — скоупированный update (change update-files-batch).
+// identityRoot — корень конфигурации (cfg.RootPath): от него считаются
+// rel_path, discovery git-источников, backfill привязок и scan_runs.root_path
+// — независимо от скоупа. scope — walk-скоуп перечисления (full / dir / files).
+//
+// --modified=false = полная пересборка индекса кодовой базы: сброс таблиц
+// (RTI/TRC-сессии, история scan_runs и schema_migrations сохраняются),
+// удаление LSA-sidecar и делегация в init-пайплайн. Скоупированные прогоны
+// несовместимы с полной пересборкой (валидация в cmd до сброса таблиц).
+func (idx *Indexer) UpdateScopedStartedAt(ctx context.Context, identityRoot string, scope WalkScope, onlyModified bool, parallel int, prepStartedAt time.Time) (*model.ScanStats, error) {
+	// --modified=false = полная пересборка индекса кодовой базы.
 	if !onlyModified {
-		return idx.fullRebuildCtx(ctx, rootPath, parallel, prepStartedAt)
+		return idx.fullRebuildCtx(ctx, identityRoot, parallel, prepStartedAt)
 	}
 
 	// Репортер стартует до всех подготовительных фаз (change
@@ -218,10 +228,13 @@ func (idx *Indexer) UpdateCtxStartedAt(ctx context.Context, rootPath string, onl
 	// (деталь сменяется перезаписью), окно между баннером и первым кадром
 	// счётчиков закрыто.
 	collector := &statsCollector{}
+	collector.Add(func(s *model.ScanStats) { s.Stage = "preparing: starting" })
 	stopProgress := startProgressReporter("update", collector.Snapshot)
 	defer stopProgress()
 
-	scanRunID, err := idx.db.CreateScanRun(ctx, rootPath)
+	// scan_runs.root_path — корень конфигурации во всех режимах (D7):
+	// история прогонов сопоставима между полными и скоупированными прогонами.
+	scanRunID, err := idx.db.CreateScanRun(ctx, identityRoot)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scan run: %w", err)
 	}
@@ -232,36 +245,106 @@ func (idx *Indexer) UpdateCtxStartedAt(ctx context.Context, rootPath string, onl
 	}
 	prepMiscDone := time.Now()
 
-	// Discovery git-источников до обхода файлов (карта для saveFileCtx +
-	// backfill существующих строк, пропущенных pre-filter'ом mtime+size):
-	// детали «git detection N/M» / «source registry upsert» prep-строки
+	// Discovery git-источников до обхода файлов — всегда по identity-корню
+	// (D6): карта источников и backfill привязок не сужаются walk-скоупом,
+	// иначе затронутые файлы получали бы продукт по эвристике пути
+	// (псевдопродукт) и ds_product_branch_id = NULL.
+	// Детали «git detection N/M» / «source registry upsert» prep-строки
 	// выставляет discoverGitSources через collector.
 	discoveryStart := time.Now()
-	discoveryCutoff := idx.discoverGitSources(ctx, rootPath, newGitDetector(), parallel, collector)
+	discoveryCutoff := idx.discoverGitSources(ctx, identityRoot, newGitDetector(), parallel, collector)
 	discoveryDone := time.Now()
+
+	// Канонизация списка --files: pre-step ДО lookup — rel_path, привязки и
+	// pre-filter оперируют каноническими путями (D3). Per-file ошибка —
+	// только путь вне корня (регистронезависимо), не блокирует остальные.
+	canonicalPaths := scope.RawPaths
+	if scope.Kind == WalkScopeFiles {
+		var canonicalErrs []error
+		canonicalPaths, canonicalErrs = fswalk.CanonicalizeList(scope.RawPaths, identityRoot)
+		for _, cerr := range canonicalErrs {
+			idx.logError(identityRoot, "File list error: %v", cerr)
+			collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
+		}
+	}
+
+	// Нормализация исторического rel_path (D5a) — отдельная фаза, не
+	// привязанная к safety-net: full — LIKE-префикс корня, dir — префикс
+	// каталога, list — = ANY канонизированных путей. Идемпотентна, лечит и
+	// pre-filter'нутые строки без переиндексации содержимого.
+	if scope.Kind == WalkScopeFiles {
+		if _, err := idx.db.BackfillRelPathsByPaths(ctx, identityRoot, canonicalPaths); err != nil {
+			idx.logError(identityRoot, "Error backfilling rel_path by paths: %v", err)
+			collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
+		}
+	} else {
+		// Скоуп строк — как walk-скоуп, но канонический rel_path всегда
+		// от identity-корня: substr от identityRoot, LIKE — корень или каталог.
+		scopeRoot := identityRoot
+		if scope.Kind == WalkScopeDir {
+			scopeRoot = scope.Dir
+		}
+		if _, err := idx.db.BackfillRelPathsByRoot(ctx, identityRoot, scopeRoot); err != nil {
+			idx.logError(identityRoot, "Error backfilling rel_path by root: %v", err)
+			collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
+		}
+	}
 
 	// Safety-net аварийного окна «reconcile → удаление старых поколений»:
 	// чистит дубли поколений, оставшиеся после падения предыдущего прогона,
 	// до walk (изменённые пути текущего прогона сюда не попадают — их
-	// поколения создаются позже).
+	// поколения создаются позже). В list-режиме пропускается: предыдущее
+	// состояние загружается точечно и дубли вне списка не видны (остаток
+	// риска — design Risks).
 	safetyNetStart := time.Now()
-	collector.Add(func(stats *model.ScanStats) { stats.Stage = "preparing: safety-net duplicates" })
-	idx.reconcileStaleFileGenerations(ctx, rootPath)
+	if scope.Kind != WalkScopeFiles {
+		collector.Add(func(stats *model.ScanStats) { stats.Stage = "preparing: safety-net duplicates" })
+		// Скоуп safety-net повторяет скоуп загрузки состояния: dir — только
+		// подкаталог, как в исходном -p-коде; дубли вне скоупа не трогаются.
+		safetyRoot := identityRoot
+		if scope.Kind == WalkScopeDir {
+			safetyRoot = scope.Dir
+		}
+		idx.reconcileStaleFileGenerations(ctx, safetyRoot)
+	}
 	safetyNetDone := time.Now()
 
+	// Загрузка предыдущего состояния по скоупу: full — весь корень, dir —
+	// LIKE-префикс каталога, files — точечно по канонизированным путям.
 	stateLoadStart := time.Now()
 	collector.Add(func(stats *model.ScanStats) { stats.Stage = "preparing: load state files" })
-	existing, err := idx.db.GetLatestFilesByRootPath(ctx, rootPath)
+	var existing map[string]*model.File
+	switch scope.Kind {
+	case WalkScopeFiles:
+		existing, err = idx.db.GetLatestFilesByPaths(ctx, canonicalPaths)
+	default:
+		stateRoot := identityRoot
+		if scope.Kind == WalkScopeDir {
+			stateRoot = scope.Dir
+		}
+		existing, err = idx.db.GetLatestFilesByRootPath(ctx, stateRoot)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to load previous file state: %w", err)
 	}
 
+	// Источник перечисления (D2): Walker (full: единый корень; dir: walkRoot
+	// каталог, relRoot identity) либо ListSource (--files, канонизированные
+	// пути, фильтрация identity-relative).
 	includePatterns, excludePatterns := idx.walkerPatterns()
-	walker := fswalk.NewWalker(rootPath, includePatterns, excludePatterns)
+	var source fswalk.FileSource
+	switch scope.Kind {
+	case WalkScopeDir:
+		source = fswalk.NewWalker(scope.Dir, identityRoot, includePatterns, excludePatterns)
+	case WalkScopeFiles:
+		source = fswalk.NewListSource(identityRoot, canonicalPaths, includePatterns, excludePatterns)
+	default:
+		source = fswalk.NewWalker(identityRoot, identityRoot, includePatterns, excludePatterns)
+	}
 
 	// Pre-filter: пропускаем чтение файлов, у которых mtime+size не изменились.
 	// Применяется только при инкрементальном режиме (--modified=true, дефолт);
-	// при --modified=false pre-filter не устанавливается — walker читает и
+	// при --modified=false pre-filter не устанавливается — источник читает и
 	// хеширует все файлы, обеспечивая полный перепрох (design D6 change
 	// fix-sql-tables-update-pollution)
 	if onlyModified {
@@ -269,7 +352,7 @@ func (idx *Indexer) UpdateCtxStartedAt(ctx context.Context, rootPath string, onl
 		for path, f := range existing {
 			fingerprints[path] = fswalk.FileFingerprint{Size: f.SizeBytes, ModTime: f.ModifiedAt}
 		}
-		walker.SetPreFilter(fingerprints)
+		source.SetPreFilter(fingerprints)
 	}
 
 	// Фаза load state закрывается здесь, а не сразу после SELECT: построение
@@ -280,7 +363,7 @@ func (idx *Indexer) UpdateCtxStartedAt(ctx context.Context, rootPath string, onl
 	stateLoadDone := time.Now()
 
 	walkStart := time.Now()
-	filesCh, errsCh := walker.WalkParallelCtx(ctx, parallel)
+	filesCh, errsCh := source.WalkParallelCtx(ctx, parallel)
 	jobs := make(chan indexedFileJob, 128)
 	seen := make(map[string]struct{})
 	var workersWG sync.WaitGroup
@@ -349,7 +432,7 @@ func (idx *Indexer) UpdateCtxStartedAt(ctx context.Context, rootPath string, onl
 		}
 	}()
 
-	// Чтение ошибок walker'а с поддержкой отмены.
+	// Чтение ошибок источника с поддержкой отмены.
 errorLoopUpdate:
 	for {
 		select {
@@ -357,7 +440,7 @@ errorLoopUpdate:
 			if !ok {
 				break errorLoopUpdate
 			}
-			idx.logError(rootPath, "Walker error: %v", err)
+			idx.logError(identityRoot, "Walker error: %v", err)
 			collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
 		case <-ctx.Done():
 			break errorLoopUpdate
@@ -370,14 +453,21 @@ errorLoopUpdate:
 	workersWG.Wait()
 	processDone := time.Now()
 
-	// Удалённые файлы = пути из предыдущего индекса, не увиденные walker'ом
-	// (seen заполнен feeder'ом, канал закрыт — набор полный).
-	removedPaths := make([]string, 0, 128)
-	for path := range existing {
-		if _, ok := seen[path]; ok {
-			continue
+	// Удалённые файлы = пути из предыдущего индекса, не увиденные источником
+	// (seen заполнен feeder'ом, канал закрыт — набор полный). В list-режиме
+	// ветка удаления не выполняется вовсе (D4): previous state загружен
+	// точечно по списку, «путь в списке + строка в индексе + файла нет»
+	// оставляет строку живой — удаление absent-путей скоупа уничтожало бы
+	// корпус. Смена поколений изменённых файлов (modifiedPaths) — штатно.
+	var removedPaths []string
+	if scope.Kind != WalkScopeFiles {
+		removedPaths = make([]string, 0, 128)
+		for path := range existing {
+			if _, ok := seen[path]; ok {
+				continue
+			}
+			removedPaths = append(removedPaths, path)
 		}
-		removedPaths = append(removedPaths, path)
 	}
 
 	// Согласование графа связей (change relations-incremental-consistency):
@@ -457,7 +547,7 @@ errorLoopUpdate:
 		return nil, fmt.Errorf("failed to finalize scan run: %w", err)
 	}
 	// ANALYZE после успешного update — см. комментарий в runInitPipeline.
-	idx.analyzeAfterRun(ctx, rootPath)
+	idx.analyzeAfterRun(ctx, identityRoot)
 	if ctx.Err() != nil {
 		return &stats, ctx.Err()
 	}

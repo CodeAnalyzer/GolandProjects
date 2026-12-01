@@ -69,38 +69,54 @@ type FileFingerprint struct {
 
 // Walker обходчик файлов
 type Walker struct {
-	rootPath        string
-	includePatterns []string
-	excludePatterns []string
-	includeRegexps  []*regexp.Regexp
-	excludeRegexps  []*regexp.Regexp
+	// walkRoot — корень обхода: WalkDir и база include/exclude-фильтрации
+	// (walk-relative пути). При полном прогоне совпадает с relRoot.
+	walkRoot string
+	// relRoot — identity-корень (root_path конфигурации): база эмитируемого
+	// FileInfo.RelPath. При -p walkRoot — подкаталог, relRoot — корень.
+	relRoot string
+	// patternMatcher — скомпилированные include/exclude-паттерны,
+	// применяемые к walk-relative пути.
+	patternMatcher
 	// preFilter — карта известных файлов для пропуска по mtime+size (Update only).
 	// Ключ: нормализованный path (filepath.ToSlash). nil = pre-filter отключён.
 	preFilter map[string]FileFingerprint
 }
 
-// NewWalker создаёт новый walker
-func NewWalker(rootPath string, includePatterns, excludePatterns []string) *Walker {
-	w := &Walker{
-		rootPath:        rootPath,
-		includePatterns: includePatterns,
-		excludePatterns: excludePatterns,
+// NewWalker создаёт новый walker. walkRoot — корень обхода (walk-scope),
+// relRoot — identity-корень для RelPath. Для полного прогона и init
+// передаётся один и тот же корень (walkRoot == relRoot).
+func NewWalker(walkRoot, relRoot string, includePatterns, excludePatterns []string) *Walker {
+	return &Walker{
+		walkRoot:       walkRoot,
+		relRoot:        relRoot,
+		patternMatcher: newPatternMatcher(includePatterns, excludePatterns),
 	}
+}
 
-	// Паттерны компилируются один раз при создании Walker,
-	// чтобы не тратить время на regexp.Compile для каждого файла.
+// patternMatcher — скомпилированные include/exclude glob-паттерны и их
+// применение к relative-пути (полный путь и basename). Общая логика
+// Walker (walk-relative база) и ListSource (identity-relative база).
+type patternMatcher struct {
+	includeRegexps []*regexp.Regexp
+	excludeRegexps []*regexp.Regexp
+}
+
+// newPatternMatcher компилирует паттерны один раз при создании источника,
+// чтобы не тратить время на regexp.Compile для каждого файла.
+func newPatternMatcher(includePatterns, excludePatterns []string) patternMatcher {
+	var m patternMatcher
 	for _, p := range includePatterns {
 		if re := patternToRegexp(p); re != nil {
-			w.includeRegexps = append(w.includeRegexps, re)
+			m.includeRegexps = append(m.includeRegexps, re)
 		}
 	}
 	for _, p := range excludePatterns {
 		if re := patternToRegexp(p); re != nil {
-			w.excludeRegexps = append(w.excludeRegexps, re)
+			m.excludeRegexps = append(m.excludeRegexps, re)
 		}
 	}
-
-	return w
+	return m
 }
 
 // patternToRegexp преобразует glob-паттерн в regexp
@@ -175,7 +191,7 @@ func (w *Walker) WalkParallelCtx(ctx context.Context, workers int) (<-chan FileI
 		defer wg.Done()
 		defer close(fileQueue)
 
-		err := filepath.WalkDir(w.rootPath, func(path string, d fs.DirEntry, err error) error {
+		err := filepath.WalkDir(w.walkRoot, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				select {
 				case errorsChan <- err:
@@ -192,7 +208,10 @@ func (w *Walker) WalkParallelCtx(ctx context.Context, workers int) (<-chan FileI
 				return nil
 			}
 
-			relPath, err := filepath.Rel(w.rootPath, path)
+			// База include/exclude-фильтрации — walk-relative путь: якорные
+			// паттерны (exe/*) сохраняют текущую семантику при -p. Эмитируемый
+			// RelPath — identity-relative от relRoot (root_path конфигурации).
+			filterRelPath, err := filepath.Rel(w.walkRoot, path)
 			if err != nil {
 				select {
 				case errorsChan <- fmt.Errorf("failed to get relative path: %w", err):
@@ -201,13 +220,27 @@ func (w *Walker) WalkParallelCtx(ctx context.Context, workers int) (<-chan FileI
 				}
 				return nil
 			}
-			relPath = filepath.ToSlash(relPath)
+			filterRelPath = filepath.ToSlash(filterRelPath)
 
-			if w.isExcluded(relPath) {
+			if w.isExcluded(filterRelPath) {
 				return nil
 			}
-			if !w.isIncluded(relPath) {
+			if !w.isIncluded(filterRelPath) {
 				return nil
+			}
+
+			relPath := filterRelPath
+			if w.relRoot != w.walkRoot {
+				identityRel, err := filepath.Rel(w.relRoot, path)
+				if err != nil {
+					select {
+					case errorsChan <- fmt.Errorf("failed to get identity-relative path: %w", err):
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					return nil
+				}
+				relPath = filepath.ToSlash(identityRel)
 			}
 
 			info, err := d.Info()
@@ -228,19 +261,8 @@ func (w *Walker) WalkParallelCtx(ctx context.Context, workers int) (<-chan FileI
 			if w.preFilter != nil {
 				if fp, ok := w.preFilter[normalizedPath]; ok {
 					if fp.Size == info.Size() && modTimeMatch(fp.ModTime, info.ModTime()) {
-						encoding, language := getEncodingAndLanguage(ext)
 						select {
-						case filesChan <- FileInfo{
-							Path:        normalizedPath,
-							RelPath:     relPath,
-							Extension:   ext,
-							Size:        info.Size(),
-							Hash:        "", // маркер: файл не читался
-							ModifiedAt:  info.ModTime(),
-							Encoding:    encoding,
-							Language:    language,
-							IsGenerated: isGeneratedFile(relPath, ext),
-						}:
+						case filesChan <- buildPreFilteredFileInfo(normalizedPath, relPath, ext, info):
 						case <-ctx.Done():
 							return ctx.Err()
 						}
@@ -278,66 +300,17 @@ func (w *Walker) WalkParallelCtx(ctx context.Context, workers int) (<-chan FileI
 					if !ok {
 						return
 					}
-					content, err := os.ReadFile(task.path)
+					fi, err := buildFileInfo(task.path, task.relPath, task.ext, task.info)
 					if err != nil {
 						select {
-						case errorsChan <- fmt.Errorf("failed to read %s: %w", task.path, err):
+						case errorsChan <- err:
 						case <-ctx.Done():
 							return
 						}
 						continue
 					}
-					hash := computeHashBytes(content)
-					encoding, language := getEncodingAndLanguage(task.ext)
-					encodingRefined := false
-					// Шаг 0 (до ASCII fast-path и до диспетчеризации по
-					// расширению, включая xml/md/yaml/t01): UTF-16 детект по
-					// BOM/NUL-эвристике. UTF-16LE-байты ≤0x7F, поэтому
-					// однобайтовые эвристики такой файл не видят. Результат —
-					// только метаданные: Content остаётся сырыми байтами
-					// (SHA-256 — по сырым байтам), декодируют точки входа
-					// формата.
-					prior := encpkg.Encoding(encoding)
-					if detected, ok := encpkg.DetectBOMOrUTF16(content); ok {
-						encoding = string(detected)
-						encodingRefined = detected != prior
-					} else if task.ext == "md" {
-						// Markdown: кодировка определяется по содержимому (UTF-8 приоритет, CP1251 fallback)
-						encoding = string(encpkg.DetectMarkdownEncoding(content))
-					} else if task.ext == "xml" {
-						// XML: фактическая кодировка по декларации с проверкой
-						// достоверности (utf8.Valid) и содержимому — иначе
-						// файл с ложной UTF-8-декларацией сохранит фиктивный
-						// UTF8 в files.encoding. XML-парсер выполняет ту же
-						// детекцию повторно — результат детерминирован.
-						detected := encpkg.DetectXMLEncoding(content)
-						if detected != prior {
-							encoding = string(detected)
-							encodingRefined = true
-						}
-					} else if isContentDetectedExt(task.ext) {
-						// Single-byte legacy-форматы: детекция по содержимому,
-						// карта расширений служит prior (ASCII → prior, tie → prior).
-						detected := encpkg.DetectFromBytesWithPrior(content, prior)
-						if detected != prior {
-							encoding = string(detected)
-							encodingRefined = true
-						}
-					}
 					select {
-					case filesChan <- FileInfo{
-						Path:            filepath.ToSlash(task.path),
-						RelPath:         task.relPath,
-						Extension:       task.ext,
-						Size:            task.info.Size(),
-						Hash:            hash,
-						ModifiedAt:      task.info.ModTime(),
-						Encoding:        encoding,
-						Language:        language,
-						IsGenerated:     isGeneratedFile(task.relPath, task.ext),
-						EncodingRefined: encodingRefined,
-						Content:         content,
-					}:
+					case filesChan <- fi:
 					case <-ctx.Done():
 						return
 					}
@@ -356,11 +329,88 @@ func (w *Walker) WalkParallelCtx(ctx context.Context, workers int) (<-chan FileI
 	return filesChan, errorsChan
 }
 
-// isExcluded проверяет, должен ли файл быть исключён
-func (w *Walker) isExcluded(path string) bool {
-	// Проверяем и полный относительный путь, и только basename,
-	// чтобы работали паттерны обоих типов: "dir/*" и "*.bak".
-	for _, re := range w.excludeRegexps {
+// buildFileInfo — общая worker-логика чтения+хэширования+детекции кодировки
+// для Walker и ListSource. Возвращает готовый FileInfo с заполненным Content.
+func buildFileInfo(path, relPath, ext string, info fs.FileInfo) (FileInfo, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return FileInfo{}, fmt.Errorf("failed to read %s: %w", path, err)
+	}
+	hash := computeHashBytes(content)
+	encoding, language := getEncodingAndLanguage(ext)
+	encodingRefined := false
+	// Шаг 0 (до ASCII fast-path и до диспетчеризации по
+	// расширению, включая xml/md/yaml/t01): UTF-16 детект по
+	// BOM/NUL-эвристике. UTF-16LE-байты ≤0x7F, поэтому
+	// однобайтовые эвристики такой файл не видят. Результат —
+	// только метаданные: Content остаётся сырыми байтами
+	// (SHA-256 — по сырым байтам), декодируют точки входа
+	// формата.
+	prior := encpkg.Encoding(encoding)
+	if detected, ok := encpkg.DetectBOMOrUTF16(content); ok {
+		encoding = string(detected)
+		encodingRefined = detected != prior
+	} else if ext == "md" {
+		// Markdown: кодировка определяется по содержимому (UTF-8 приоритет, CP1251 fallback)
+		encoding = string(encpkg.DetectMarkdownEncoding(content))
+	} else if ext == "xml" {
+		// XML: фактическая кодировка по декларации с проверкой
+		// достоверности (utf8.Valid) и содержимому — иначе
+		// файл с ложной UTF-8-декларацией сохранит фиктивный
+		// UTF8 в files.encoding. XML-парсер выполняет ту же
+		// детекцию повторно — результат детерминирован.
+		detected := encpkg.DetectXMLEncoding(content)
+		if detected != prior {
+			encoding = string(detected)
+			encodingRefined = true
+		}
+	} else if isContentDetectedExt(ext) {
+		// Single-byte legacy-форматы: детекция по содержимому,
+		// карта расширений служит prior (ASCII → prior, tie → prior).
+		detected := encpkg.DetectFromBytesWithPrior(content, prior)
+		if detected != prior {
+			encoding = string(detected)
+			encodingRefined = true
+		}
+	}
+	return FileInfo{
+		Path:            filepath.ToSlash(path),
+		RelPath:         relPath,
+		Extension:       ext,
+		Size:            info.Size(),
+		Hash:            hash,
+		ModifiedAt:      info.ModTime(),
+		Encoding:        encoding,
+		Language:        language,
+		IsGenerated:     isGeneratedFile(relPath, ext),
+		EncodingRefined: encodingRefined,
+		Content:         content,
+	}, nil
+}
+
+// buildPreFilteredFileInfo — FileInfo-маркер «файл не читался» (Hash = ""):
+// метаданные из info без чтения с диска. Общая логика Walker и ListSource
+// для пропуска по совпадению mtime+size.
+func buildPreFilteredFileInfo(path, relPath, ext string, info fs.FileInfo) FileInfo {
+	encoding, language := getEncodingAndLanguage(ext)
+	return FileInfo{
+		Path:        filepath.ToSlash(path),
+		RelPath:     relPath,
+		Extension:   ext,
+		Size:        info.Size(),
+		Hash:        "", // маркер: файл не читался
+		ModifiedAt:  info.ModTime(),
+		Encoding:    encoding,
+		Language:    language,
+		IsGenerated: isGeneratedFile(relPath, ext),
+	}
+}
+
+// isExcluded проверяет, должен ли файл быть исключён.
+// Проверяются и полный относительный путь, и только basename,
+// чтобы работали паттерны обоих типов: "dir/*" и "*.bak".
+func (m patternMatcher) isExcluded(path string) bool {
+	for _, re := range m.excludeRegexps {
 		if re.MatchString(path) {
 			return true
 		}
@@ -372,14 +422,14 @@ func (w *Walker) isExcluded(path string) bool {
 	return false
 }
 
-// isIncluded проверяет, должен ли файл быть включён
-func (w *Walker) isIncluded(path string) bool {
-	// При пустом списке include считаем, что ограничений нет.
-	if len(w.includeRegexps) == 0 {
+// isIncluded проверяет, должен ли файл быть включён.
+// При пустом списке include считаем, что ограничений нет.
+func (m patternMatcher) isIncluded(path string) bool {
+	if len(m.includeRegexps) == 0 {
 		return true
 	}
 
-	for _, re := range w.includeRegexps {
+	for _, re := range m.includeRegexps {
 		if re.MatchString(path) || re.MatchString(filepath.Base(path)) {
 			return true
 		}

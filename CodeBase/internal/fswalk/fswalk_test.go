@@ -42,7 +42,7 @@ func TestPatternToRegexp(t *testing.T) {
 }
 
 func TestWalkerIncludeExclude(t *testing.T) {
-	w := NewWalker("root", []string{"*.sql", "src/*.pas"}, []string{"*.bak", "temp/*"})
+	w := NewWalker("root", "root", []string{"*.sql", "src/*.pas"}, []string{"*.bak", "temp/*"})
 
 	if !w.isIncluded("query.sql") {
 		t.Fatalf("expected query.sql to be included")
@@ -62,7 +62,7 @@ func TestWalkerIncludeExclude(t *testing.T) {
 }
 
 func TestWalkerEmptyIncludeAllowsAll(t *testing.T) {
-	w := NewWalker("root", nil, nil)
+	w := NewWalker("root", "root", nil, nil)
 	if !w.isIncluded("readme.txt") {
 		t.Fatalf("expected empty include list to allow file")
 	}
@@ -123,7 +123,7 @@ func TestWalkReturnsIncludedFiles(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "old.bak"), "skip")
 	writeTestFile(t, filepath.Join(root, ".hidden", "hidden.sql"), "skip")
 
-	w := NewWalker(root, []string{"*.sql", "*.pas"}, []string{"*.bak"})
+	w := NewWalker(root, root, []string{"*.sql", "*.pas"}, []string{"*.bak"})
 	filesChan, errorsChan := w.Walk()
 
 	var files []FileInfo
@@ -168,7 +168,7 @@ func TestWalkParallelReturnsIncludedFiles(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "c.pas"), "unit C;")
 	writeTestFile(t, filepath.Join(root, "skip.txt"), "skip")
 
-	w := NewWalker(root, []string{"*.sql", "*.pas"}, nil)
+	w := NewWalker(root, root, []string{"*.sql", "*.pas"}, nil)
 	filesChan, errorsChan := w.WalkParallel(4)
 
 	var files []FileInfo
@@ -208,7 +208,7 @@ func TestWalkParallelPreFilterSkipsUnchanged(t *testing.T) {
 
 	// Pre-filter: unchanged.sql совпадает, modified.sql — нет (разный размер)
 	normalizedPath := filepath.ToSlash(filepath.Join(root, "unchanged.sql"))
-	w := NewWalker(root, []string{"*.sql"}, nil)
+	w := NewWalker(root, root, []string{"*.sql"}, nil)
 	w.SetPreFilter(map[string]FileFingerprint{
 		normalizedPath: {Size: info1.Size(), ModTime: info1.ModTime()},
 	})
@@ -260,7 +260,7 @@ func TestWalkParallelPreFilterSizeMismatchReadsFile(t *testing.T) {
 	normalizedPath := filepath.ToSlash(filepath.Join(root, "changed.sql"))
 
 	// Pre-filter с неверным размером — файл должен быть прочитан
-	w := NewWalker(root, []string{"*.sql"}, nil)
+	w := NewWalker(root, root, []string{"*.sql"}, nil)
 	w.SetPreFilter(map[string]FileFingerprint{
 		normalizedPath: {Size: info.Size() + 999, ModTime: info.ModTime()},
 	})
@@ -288,7 +288,7 @@ func TestWalkParallelPreFilterModTimeMismatchReadsFile(t *testing.T) {
 	normalizedPath := filepath.ToSlash(filepath.Join(root, "touched.sql"))
 
 	// Pre-filter с неверным mtime — файл должен быть прочитан
-	w := NewWalker(root, []string{"*.sql"}, nil)
+	w := NewWalker(root, root, []string{"*.sql"}, nil)
 	w.SetPreFilter(map[string]FileFingerprint{
 		normalizedPath: {Size: info.Size(), ModTime: info.ModTime().Add(-1 * time.Hour)},
 	})
@@ -316,7 +316,7 @@ func TestWalkParallelPreFilterMicrosecondSkewMatches(t *testing.T) {
 	normalizedPath := filepath.ToSlash(filepath.Join(root, "db.sql"))
 
 	// Pre-filter с mtime сдвинутым на 500µs (имитация потери точности в PostgreSQL)
-	w := NewWalker(root, []string{"*.sql"}, nil)
+	w := NewWalker(root, root, []string{"*.sql"}, nil)
 	w.SetPreFilter(map[string]FileFingerprint{
 		normalizedPath: {Size: info.Size(), ModTime: info.ModTime().Add(500 * time.Microsecond)},
 	})
@@ -345,7 +345,7 @@ func TestWalkParallelCtx_CancelStopsPipeline(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	w := NewWalker(root, []string{"*.sql"}, nil)
+	w := NewWalker(root, root, []string{"*.sql"}, nil)
 	filesChan, errorsChan := w.WalkParallelCtx(ctx, 2)
 
 	// Читаем первый файл, затем отменяем
@@ -388,7 +388,7 @@ func TestWalkParallelCtx_PreFilterNoPanic(t *testing.T) {
 		preFilter[filepath.ToSlash(p)] = FileFingerprint{Size: info.Size(), ModTime: info.ModTime()}
 	}
 
-	w := NewWalker(root, []string{"*.sql"}, nil)
+	w := NewWalker(root, root, []string{"*.sql"}, nil)
 	w.SetPreFilter(preFilter)
 
 	// 1 воркер — fileQueue будет пуст, read worker выйдет быстро.
@@ -429,7 +429,7 @@ func TestWalkMarkdownAndYamlFiles(t *testing.T) {
 	// config.yaml openspec-корня
 	writeTestFile(t, filepath.Join(root, "fa-cards", "openspec", "config.yaml"), "schema: spec-driven\n")
 
-	w := NewWalker(root, []string{"*.md", "*.yaml"}, nil)
+	w := NewWalker(root, root, []string{"*.md", "*.yaml"}, nil)
 	filesChan, errorsChan := w.Walk()
 
 	var files []FileInfo
@@ -477,7 +477,7 @@ func TestWalkPreFilterSkipsUnchangedMarkdown(t *testing.T) {
 		filepath.ToSlash(mdPath): {Size: info.Size(), ModTime: info.ModTime()},
 	}
 
-	w := NewWalker(root, []string{"*.md"}, nil)
+	w := NewWalker(root, root, []string{"*.md"}, nil)
 	w.SetPreFilter(preFilter)
 
 	filesChan, errorsChan := w.Walk()
@@ -554,7 +554,7 @@ func TestWalkParallelContentEncodingDetection(t *testing.T) {
 	}
 	writeTestFileBytes(t, filepath.Join(root, "unit.pas"), cp866Pas)
 
-	w := NewWalker(root, []string{"*.sql", "*.pas"}, nil)
+	w := NewWalker(root, root, []string{"*.sql", "*.pas"}, nil)
 	filesChan, errorsChan := w.WalkParallel(4)
 
 	var files []FileInfo
@@ -618,7 +618,7 @@ func TestWalkParallelPreFilterNoEncodingRefined(t *testing.T) {
 	writeTestFileBytes(t, path, cp1251Bytes)
 
 	info, _ := os.Stat(path)
-	w := NewWalker(root, []string{"*.sql"}, nil)
+	w := NewWalker(root, root, []string{"*.sql"}, nil)
 	w.SetPreFilter(map[string]FileFingerprint{
 		filepath.ToSlash(path): {Size: info.Size(), ModTime: info.ModTime()},
 	})
@@ -691,7 +691,7 @@ func TestWalkParallelUTF16Detection(t *testing.T) {
 	// XML с честной UTF-8: кодировка UTF8, не refined.
 	writeTestFile(t, filepath.Join(root, "plain.xml"), `<?xml version="1.0" encoding="UTF-8"?><Object><Name>X</Name></Object>`)
 
-	w := NewWalker(root, []string{"*.sql", "*.t01", "*.yaml", "*.xml"}, nil)
+	w := NewWalker(root, root, []string{"*.sql", "*.t01", "*.yaml", "*.xml"}, nil)
 	filesChan, errorsChan := w.WalkParallel(4)
 
 	var files []FileInfo
@@ -751,7 +751,7 @@ func TestWalkParallelXMLFalseDeclaration(t *testing.T) {
 	data := append([]byte(`<?xml version="1.0" encoding="UTF-8"?>`), cp1251Body...)
 	writeTestFileBytes(t, filepath.Join(root, "API_GSOD_mini.xml"), data)
 
-	w := NewWalker(root, []string{"*.xml"}, nil)
+	w := NewWalker(root, root, []string{"*.xml"}, nil)
 	filesChan, errorsChan := w.WalkParallel(2)
 
 	var files []FileInfo
@@ -781,5 +781,86 @@ func writeTestFileBytes(t *testing.T, path string, content []byte) {
 	}
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		t.Fatalf("write file: %v", err)
+	}
+}
+
+// walkAll — собирает все FileInfo из каналов источника (Walker/ListSource),
+// падая на ошибках.
+func walkAll(t *testing.T, src FileSource) []FileInfo {
+	t.Helper()
+	filesCh, errsCh := src.WalkParallelCtx(context.Background(), 2)
+	var files []FileInfo
+	for file := range filesCh {
+		files = append(files, file)
+	}
+	for err := range errsCh {
+		if err != nil {
+			t.Fatalf("Walk returned error: %v", err)
+		}
+	}
+	return files
+}
+
+// TestRelPathRelativeToRelRoot — при каталожном скоупе (-p) walkRoot —
+// подкаталог, relRoot — корень конфигурации: эмитируемый RelPath
+// identity-relative (от relRoot), Path — тот же абсолютный путь, что и в
+// полном прогоне (files.path не зависит от скоупа). Полный режим — без
+// изменений.
+func TestRelPathRelativeToRelRoot(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "src", "a.sql"), "select 1")
+	writeTestFile(t, filepath.Join(root, "sub", "b.sql"), "select 2")
+
+	// Полный режим: walkRoot == relRoot → RelPath от корня.
+	full := NewWalker(root, root, []string{"*.sql"}, nil)
+	var fullB FileInfo
+	for _, f := range walkAll(t, full) {
+		if f.RelPath == "sub/b.sql" {
+			fullB = f
+		}
+	}
+	if fullB.Path == "" {
+		t.Fatal("full walk did not emit sub/b.sql")
+	}
+	if fullB.RelPath != "sub/b.sql" {
+		t.Fatalf("full RelPath = %q, want sub/b.sql", fullB.RelPath)
+	}
+
+	// Каталожный скоуп: только sub/ обходим, но RelPath — от root.
+	dir := NewWalker(filepath.Join(root, "sub"), root, []string{"*.sql"}, nil)
+	files := walkAll(t, dir)
+	if len(files) != 1 {
+		t.Fatalf("dir walk files = %#v, want 1 file", files)
+	}
+	got := files[0]
+	if got.RelPath != "sub/b.sql" {
+		t.Fatalf("RelPath = %q, want sub/b.sql", got.RelPath)
+	}
+	if got.Path != fullB.Path {
+		t.Fatalf("Path = %q, want same as full walk %q", got.Path, fullB.Path)
+	}
+	if got.Hash != fullB.Hash || got.Encoding != fullB.Encoding || got.Language != fullB.Language {
+		t.Fatalf("dir-scope FileInfo differs from full: %+v vs %+v", got, fullB)
+	}
+}
+
+// TestExcludeScopeAnchoredPatternsAtDirScope — семантика exclude при
+// каталожном скоупе: якорный паттерн (exe/*) якорится к walkRoot (корню
+// обхода), неякорный (*/backup/*) матчится на любой глубине walk-relative
+// пути — как и в полном прогоне.
+func TestExcludeScopeAnchoredPatternsAtDirScope(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "fa-contracts")
+	writeTestFile(t, filepath.Join(sub, "exe", "x.sql"), "select 1")
+	writeTestFile(t, filepath.Join(sub, "src", "backup", "y.sql"), "select 2")
+	writeTestFile(t, filepath.Join(sub, "keep.sql"), "select 3")
+
+	w := NewWalker(sub, root, []string{"*.sql"}, []string{"exe/*", "*/backup/*"})
+	files := walkAll(t, w)
+	if len(files) != 1 {
+		t.Fatalf("walked files = %#v, want only keep.sql", files)
+	}
+	if files[0].RelPath != "fa-contracts/keep.sql" {
+		t.Fatalf("RelPath = %q, want fa-contracts/keep.sql", files[0].RelPath)
 	}
 }

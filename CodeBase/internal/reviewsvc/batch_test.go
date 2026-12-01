@@ -11,10 +11,12 @@ import (
 	"github.com/codebase/internal/review"
 )
 
-func TestReadReviewFileList(t *testing.T) {
+// TestReadReviewFileList_Delegates — ревью-ридер делегирует общему
+// internal/filelist: формат и дедуп не изменились.
+func TestReadReviewFileList_Delegates(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "list.txt")
-	content := "\ufeff# comment\r\n\r\n \"a.sql\" \r\n'b.sql'\r\n a.sql \r\nA.SQL\r\n#ignored\r\n"
+	content := "# comment\r\n\r\n \"a.sql\" \r\nA.SQL\r\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("write list: %v", err)
 	}
@@ -23,43 +25,12 @@ func TestReadReviewFileList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadReviewFileList: %v", err)
 	}
-	want := []string{"a.sql", "b.sql"}
-	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
-		t.Fatalf("paths = %#v, want %#v", got, want)
-	}
-}
-
-func TestReadReviewFileList_EmptyAndMissing(t *testing.T) {
-	dir := t.TempDir()
-	empty := filepath.Join(dir, "empty.txt")
-	if err := os.WriteFile(empty, []byte("# only comments\n\n"), 0o644); err != nil {
-		t.Fatalf("write empty list: %v", err)
-	}
-	got, err := ReadReviewFileList(empty)
-	if err != nil {
-		t.Fatalf("ReadReviewFileList(empty): %v", err)
-	}
-	if len(got) != 0 {
-		t.Fatalf("paths = %#v, want empty", got)
+	if len(got) != 1 || got[0] != "a.sql" {
+		t.Fatalf("paths = %#v, want [a.sql]", got)
 	}
 
 	if _, err := ReadReviewFileList(filepath.Join(dir, "missing.txt")); err == nil {
 		t.Fatal("expected error for missing list file")
-	}
-}
-
-func TestTrimPairedQuotes(t *testing.T) {
-	cases := map[string]string{
-		`"a.sql"`:   "a.sql",
-		`'b.sql'`:   "b.sql",
-		`  c.sql  `: "  c.sql  ",
-		`"a.sql`:    `"a.sql`,
-		`a.sql"`:    `a.sql"`,
-	}
-	for in, want := range cases {
-		if got := trimPairedQuotes(in); got != want {
-			t.Fatalf("trimPairedQuotes(%q) = %q, want %q", in, got, want)
-		}
 	}
 }
 

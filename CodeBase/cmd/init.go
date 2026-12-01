@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -88,6 +89,13 @@ Arguments:
 				return fmt.Errorf("root path not specified. Use 'codebase init <path>' or set root_path in config")
 			}
 			rootPath = cfg.RootPath
+		}
+
+		// Нормализация корня как в update (Abs+Clean): files.path init- и
+		// update-прогонов единый. Относительный root_path без Abs породил бы
+		// расхождение ключей поколений при первом update после init.
+		if abs, err := filepath.Abs(rootPath); err == nil {
+			rootPath = abs
 		}
 
 		// Ранняя валидация пути позволяет завершиться до подключения к БД,

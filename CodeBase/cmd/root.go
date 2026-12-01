@@ -25,8 +25,8 @@ import (
 
 var (
 	appName        = "CodeBase"
-	version        = "0.9.5"
-	buildNumber    = "1733"
+	version        = "0.9.6"
+	buildNumber    = "1738"
 	copyright      = "Copyright (c) 2026"
 	cfgFile        string
 	commandLogger  *log.Logger

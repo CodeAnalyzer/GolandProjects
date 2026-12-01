@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/codebase/internal/config"
+	"github.com/codebase/internal/filelist"
+	"github.com/codebase/internal/fswalk"
 	"github.com/codebase/internal/indexer"
 	"github.com/codebase/internal/store"
 	"github.com/codebase/internal/systemsvc"
@@ -18,13 +21,17 @@ import (
 var (
 	onlyModified bool
 	updatePath   string
+	updateFiles  string
 )
 
 var updateCmd = &cobra.Command{
 	Use:   "update",
 	Short: "Incremental index update",
 	Long: `Scans files and updates only changed entries in the index.
-Uses file hashes to detect changes.`,
+Uses file hashes to detect changes.
+Scope flags: -p <dir> limits the walk to a directory inside root_path
+(rel_path, product bindings and scan history stay root-wide);
+--files <list.txt> indexes exactly the files listed (one path per line).`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()
 		// update опирается на уже сохранённый root_path в config,
@@ -34,12 +41,21 @@ Uses file hashes to detect changes.`,
 			return fmt.Errorf("root path not configured")
 		}
 
-		rootPath := cfg.RootPath
-		if updatePath != "" {
-			rootPath = updatePath
-			if _, err := os.Stat(rootPath); os.IsNotExist(err) {
-				return fmt.Errorf("path does not exist: %s", rootPath)
-			}
+		// identityRoot — корень конфигурации во всех режимах: rel_path,
+		// discovery, привязки и scan_runs.root_path считаются от него
+		// (change update-files-batch). Абсолютизация и Clean: относительный
+		// root_path конфига резолвится от cwd.
+		identityRoot, err := filepath.Abs(cfg.RootPath)
+		if err != nil {
+			return fmt.Errorf("invalid root path %q: %w", cfg.RootPath, err)
+		}
+
+		// Валидация скоуп-флагов ДО баннера и NewDB (design D8): конфликты
+		// флагов, пустой список и -p вне корня — ошибки без побочных
+		// эффектов (полная пересборка не сбрасывает таблицы до проверки).
+		scope, err := buildUpdateScope(identityRoot)
+		if err != nil {
+			return err
 		}
 
 		effectiveParallel := parallel
@@ -54,10 +70,10 @@ Uses file hashes to detect changes.`,
 		// после завершения InitSchema строка очищается, и репортер
 		// продолжает её же деталями (git detection и т.д.); очистка нужна,
 		// т.к. кадры репортера короче строки схемы и \r-перезапись
-		// оставила бы видимый хвост.
+		// оставляла бы видимый хвост.
 		startedAt := time.Now()
 		fmt.Printf("\nUpdating started: %s\n", startedAt.Format("2006-01-02 15:04:05"))
-		fmt.Printf("rootPath=%s parallel=%d\n", rootPath, effectiveParallel)
+		fmt.Printf("rootPath=%s walkScope=%s parallel=%d\n", identityRoot, scope, effectiveParallel)
 		fmt.Printf("preparing | schema check/migrations... ")
 		db, err := store.NewDB(cfg.DB)
 		if err != nil {
@@ -78,7 +94,7 @@ Uses file hashes to detect changes.`,
 		// onlyModified позволяет переключаться между настоящим incremental update
 		// и принудительным повторным проходом по всем файлам без полной re-init операции.
 		idx := indexer.New(db, cfg)
-		stats, err := idx.UpdateCtxStartedAt(ctx, rootPath, onlyModified, effectiveParallel, startedAt)
+		stats, err := idx.UpdateScopedStartedAt(ctx, identityRoot, scope, onlyModified, effectiveParallel, startedAt)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				fmt.Fprintf(os.Stderr, "\nUpdating canceled by user.\n")
@@ -163,7 +179,65 @@ Uses file hashes to detect changes.`,
 
 func init() {
 	updateCmd.Flags().BoolVar(&onlyModified, "modified", true, "true = scan only modified files; false = full rebuild of codebase index (TRUNCATE codebase tables; RTI/TRC sessions and scan history are kept)")
-	updateCmd.Flags().StringVarP(&updatePath, "path", "p", "", "override root_path from config; scan only this directory")
+	updateCmd.Flags().StringVarP(&updatePath, "path", "p", "", "limit the walk to this directory inside root_path (identity: rel_path, product bindings and scan runs stay root-wide)")
+	updateCmd.Flags().StringVar(&updateFiles, "files", "", "index exactly the files from this list (one path per line; relative entries are resolved from root_path)")
 	updateCmd.Flags().IntVarP(&parallel, "parallel", "j", 4, "number of parallel workers")
 	rootCmd.AddCommand(updateCmd)
+}
+
+// buildUpdateScope строит walk-скоуп прогона по флагам: full (без скоуп-флагов
+// или -p == root), dir (-p внутрь корня, канонизирован заякоренно от
+// identityRoot — включая снап регистра префикса корня к конфигурационному),
+// files (--files; канонизация путей выполняется в прогоне). Все проверки —
+// до баннера и NewDB: конфликт флагов, пустой список, несуществующий каталог,
+// -p вне корня (регистронезависимо, по компонентам).
+func buildUpdateScope(identityRoot string) (indexer.WalkScope, error) {
+	if updateFiles != "" && updatePath != "" {
+		return indexer.WalkScope{}, fmt.Errorf("--files and -p are mutually exclusive")
+	}
+	if !onlyModified && (updateFiles != "" || updatePath != "") {
+		return indexer.WalkScope{}, fmt.Errorf("full rebuild (--modified=false) is incompatible with scope flags -p/--files")
+	}
+	if updateFiles != "" {
+		paths, err := filelist.ReadFileList(updateFiles)
+		if err != nil {
+			return indexer.WalkScope{}, fmt.Errorf("--files: %w", err)
+		}
+		if len(paths) == 0 {
+			return indexer.WalkScope{}, fmt.Errorf("--files: file list is empty: %s", updateFiles)
+		}
+		return indexer.FilesWalkScope(paths), nil
+	}
+	if updatePath == "" {
+		return indexer.FullWalkScope(), nil
+	}
+
+	// Относительный -p — Abs+Clean (резолв от cwd, как прежняя семантика
+	// «подмены» корня; записи --files, в отличие от них, резолвятся от root).
+	p := updatePath
+	if !filepath.IsAbs(p) {
+		if abs, err := filepath.Abs(p); err != nil {
+			return indexer.WalkScope{}, fmt.Errorf("invalid path %q: %w", p, err)
+		} else {
+			p = abs
+		}
+	} else {
+		p = filepath.Clean(p)
+	}
+	if _, err := os.Stat(p); os.IsNotExist(err) {
+		return indexer.WalkScope{}, fmt.Errorf("path does not exist: %s", p)
+	}
+
+	// Канонизация заякоренно от identityRoot: несуществующий хвост сохраняется
+	// как записан; путь вне корня — единственная ошибка (регистронезависимо).
+	canonical, canonicalErrs := fswalk.CanonicalizeList([]string{p}, identityRoot)
+	if len(canonicalErrs) > 0 {
+		return indexer.WalkScope{}, fmt.Errorf("%v", canonicalErrs[0])
+	}
+	dir := canonical[0]
+	// -p == корню (регистронезависимо, по компонентам) — полный скоуп.
+	if fswalk.IsPathWithin(dir, identityRoot) && fswalk.IsPathWithin(identityRoot, dir) {
+		return indexer.FullWalkScope(), nil
+	}
+	return indexer.DirWalkScope(dir), nil
 }

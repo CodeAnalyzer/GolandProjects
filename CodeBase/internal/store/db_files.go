@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/codebase/internal/model"
@@ -28,6 +29,42 @@ func (db *DB) GetLatestFilesByRootPath(ctx context.Context, rootPath string) (ma
 	}
 	defer rows.Close()
 
+	return scanLatestFiles(rows)
+}
+
+// GetLatestFilesByPaths возвращает последнее известное состояние файлов
+// по списку точных путей (режим --files): DISTINCT ON (path) + ORDER BY
+// path, id DESC даёт то же последнее поколение, что и
+// GetLatestFilesByRootPath. Пути нормализуются ToSlash; предикат
+// path = ANY(...) sargable для idx_files_path. Пустой список — пустая
+// карта без запроса.
+func (db *DB) GetLatestFilesByPaths(ctx context.Context, paths []string) (map[string]*model.File, error) {
+	if len(paths) == 0 {
+		return map[string]*model.File{}, nil
+	}
+	normalized := make([]string, 0, len(paths))
+	for _, p := range paths {
+		normalized = append(normalized, filepath.ToSlash(p))
+	}
+	rows, err := db.QueryContext(ctx, `
+		SELECT DISTINCT ON (path)
+			id, scan_run_id, ds_product_id, path, rel_path, extension, size_bytes,
+			hash_sha256, modified_at, encoding, language, created_at, updated_at
+		FROM files
+		WHERE path = ANY($1)
+		ORDER BY path, id DESC
+	`, pq.Array(normalized))
+	if err != nil {
+		return nil, fmt.Errorf("failed to query indexed files by paths: %w", err)
+	}
+	defer rows.Close()
+
+	return scanLatestFiles(rows)
+}
+
+// scanLatestFiles собирает карту path → *model.File из результата
+// «последнее поколение по path».
+func scanLatestFiles(rows *sql.Rows) (map[string]*model.File, error) {
 	files := make(map[string]*model.File)
 	for rows.Next() {
 		var f model.File
@@ -60,6 +97,66 @@ func (db *DB) GetLatestFilesByRootPath(ctx context.Context, rootPath string) (ma
 	}
 
 	return files, nil
+}
+
+// relPathPrefixLen — 1-базисная позиция substr(path, ...) первого символа
+// rel_path: сразу после «<normalized root>/». Нормализация корня единая с
+// rootLikePattern (обратные слэши → '/', без хвостового разделителя).
+func relPathPrefixLen(rootPath string) int {
+	normalizedRoot := strings.ReplaceAll(strings.TrimSpace(rootPath), `\`, "/")
+	normalizedRoot = strings.TrimSuffix(normalizedRoot, "/")
+	return len(normalizedRoot) + 2
+}
+
+// BackfillRelPathsByRoot чинит rel_path строк files в пределах скоупа
+// (режимы full/dir): rel_path = substr(path, ...) от identityRoot, скоуп
+// строк — LIKE-префикс scopeRoot (full: identityRoot, dir: каталог обхода),
+// фильтр IS DISTINCT FROM — повторный вызов no-op. Лечит исторические
+// строки с rel_path от подкаталога (дефект -p: поколения расходились по
+// rel_path) без переиндексации содержимого. Возвращает число исправленных
+// строк.
+func (db *DB) BackfillRelPathsByRoot(ctx context.Context, identityRoot, scopeRoot string) (int64, error) {
+	tag, err := db.ExecContext(ctx, `
+		UPDATE files
+		SET rel_path = substr(path, $1), updated_at = NOW()
+		WHERE path LIKE $2
+		  AND rel_path IS DISTINCT FROM substr(path, $1)
+	`, relPathPrefixLen(identityRoot), rootLikePattern(scopeRoot))
+	if err != nil {
+		return 0, fmt.Errorf("failed to backfill rel_path by root: %w", err)
+	}
+	rows, err := tag.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to count backfilled rel_path rows: %w", err)
+	}
+	return rows, nil
+}
+
+// BackfillRelPathsByPaths чинит rel_path строк files по списку
+// канонизированных путей (режим --files): тот же substr от identity-корня,
+// предикат path = ANY — точечный скоуп. Возвращает число исправленных строк.
+func (db *DB) BackfillRelPathsByPaths(ctx context.Context, rootPath string, paths []string) (int64, error) {
+	if len(paths) == 0 {
+		return 0, nil
+	}
+	normalized := make([]string, 0, len(paths))
+	for _, p := range paths {
+		normalized = append(normalized, filepath.ToSlash(p))
+	}
+	tag, err := db.ExecContext(ctx, `
+		UPDATE files
+		SET rel_path = substr(path, $1), updated_at = NOW()
+		WHERE path = ANY($2)
+		  AND rel_path IS DISTINCT FROM substr(path, $1)
+	`, relPathPrefixLen(rootPath), pq.Array(normalized))
+	if err != nil {
+		return 0, fmt.Errorf("failed to backfill rel_path by paths: %w", err)
+	}
+	rows, err := tag.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to count backfilled rel_path rows: %w", err)
+	}
+	return rows, nil
 }
 
 // DeleteFilesByPath удаляет все записи файла по path вместе с зависимыми сущностями.

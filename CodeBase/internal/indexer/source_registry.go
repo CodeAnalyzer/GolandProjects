@@ -256,9 +256,11 @@ func (idx *Indexer) discoverGitSources(ctx context.Context, rootPath string, det
 			idx.errorLogger.Printf("Source discovery: %d git sources, backfilled %d existing file rows", len(bindings), n)
 		}
 	}
-	// Стадии discovery закончились: дальше либо следующая подготовительная
-	// фаза (safety-net/load state), либо строка счётчиков walk.
-	setStage("")
+	// Stage здесь НЕ сбрасываем: в update после discovery идут ещё prep-фазы
+	// (safety-net, load state), и окно с пустым Stage между ними рисовало
+	// ложный кадр счётчиков «update | scanned=0». Переход к строке счётчиков
+	// walk делает вызывающий код (init — runner.go до обхода, update — после
+	// загрузки состояния), который всегда выставляет Stage = "".
 	return cutoff
 }
 
