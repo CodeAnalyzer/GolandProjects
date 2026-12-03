@@ -15,7 +15,7 @@ import (
 
 var (
 	procBeginRe        = regexp.MustCompile(`(?i)(?:DCL_PROC_BEGIN\s*[\(]?|__BEGIN_PROCEDURE__\s*\()([A-Za-z_][A-Za-z0-9_]*)[\)]?`)
-	procEndRe          = regexp.MustCompile(`(?i)(?:__END_PROCEDURE__|X_ANYMODE)\s*\(([A-Za-z_][A-Za-z0-9_]*)\)`)
+	procEndRe          = regexp.MustCompile(`(?i)(?:__END_PROCEDURE__|X_ANYMODE)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)`)
 	procDeclRe         = regexp.MustCompile(`(?i)create\s+(?:procedure|proc)\s+(?:[A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*)+)*([A-Za-z_][A-Za-z0-9_]*)`)
 	procCreateRe       = regexp.MustCompile(`(?i)API_CREATE_PROC\s*\(([A-Za-z_][A-Za-z0-9_]*)\)`)
 	createTableRe      = regexp.MustCompile(`(?i)\bcreate\s+(?:(?:global\s+)?temp(?:orary)?\s+|unlogged\s+)*table\s+(?:[A-Za-z_#][A-Za-z0-9_#]*(?:\s*\.\s*)+)*([A-Za-z_#][A-Za-z0-9_#]*)`)
@@ -1331,10 +1331,20 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 			continue
 		}
 
-		// Создаем процедуру из create procedure, если нет DCL_PROC_BEGIN
-		if matches := p.procDeclRe.FindStringSubmatch(trimmed); matches != nil && !inProcedure {
+		// Создаем процедуру из create procedure, если нет DCL_PROC_BEGIN.
+		// Декларация при активной (незакрытой) процедуре — начало новой процедуры:
+		// предыдущая закрывается неявно строкой выше (D2, fix-sql-proc-boundary),
+		// инвариант — одна процедура не может поглотить следующую декларацию.
+		if matches := p.procDeclRe.FindStringSubmatch(trimmed); matches != nil {
 			flushPendingColumns()
+			// Flush выполняется, пока currentProc указывает на закрываемую
+			// процедуру: фрагменты и pending-колонки атрибутируются ей
 			flushStatement(lineNum - 1)
+			if inProcedure && currentProc != nil && currentProc.LineEnd == 0 {
+				currentProc.LineEnd = lineNum - 1
+				currentProc.BodyHash = computeBodyHash(lines, currentProc.LineStart, currentProc.LineEnd)
+				result.Procedures = append(result.Procedures, currentProc)
+			}
 			procName = matches[1]
 			procLineStart = lineNum
 			currentProc = &model.SQLProcedure{
@@ -1342,6 +1352,10 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				LineStart: procLineStart,
 				Params:    make([]model.SQLParam, 0),
 			}
+			// attachDescription самозакрывается и защищён match-guard'ом
+			// (descWindowProc == имя процедуры): комментарий-разделитель между
+			// процедурами в чужое описание не утекает, а отложенное API-описание
+			// одноимённой процедуры прикрепляется как раньше
 			attachDescription(currentProc)
 			inProcedure = true
 			inProcSignature = true

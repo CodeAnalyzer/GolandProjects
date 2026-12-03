@@ -1379,3 +1379,337 @@ func TestParseContent_AliasColumnNamedAsTable(t *testing.T) {
 		t.Errorf("column tKey.tKey extracted %d times, want 1 (resolved through alias)", found)
 	}
 }
+
+// ─── fix-sql-proc-boundary: границы SQL-процедур ───
+
+// findProcByName находит процедуру по имени в результате парсинга.
+func findProcByName(t *testing.T, procs []*model.SQLProcedure, name string) *model.SQLProcedure {
+	t.Helper()
+	for _, proc := range procs {
+		if proc != nil && proc.ProcName == name {
+			return proc
+		}
+	}
+	t.Fatalf("procedure %s not found in %+v", name, procs)
+	return nil
+}
+
+// 1.1: «пробельные» терминаторы X_ANYMODE( Proc ) / __END_PROCEDURE__( Proc )
+// закрывают процедуру строкой маркера; хвост (grant execute) в тело не входит.
+func TestParseContent_ProcedureEndMarkerWithSpaces(t *testing.T) {
+	cases := []struct {
+		name     string
+		content  string
+		procName string
+		wantEnd  int
+	}{
+		{
+			name: "X_ANYMODE с пробелами",
+			content: `create proc P
+as
+begin
+	select 1
+end
+go
+X_ANYMODE( P )
+go
+
+grant execute on P to public
+`,
+			procName: "P",
+			wantEnd:  7,
+		},
+		{
+			name: "__END_PROCEDURE__ с пробелами",
+			content: `create proc Q
+as
+begin
+	select 1
+end
+__END_PROCEDURE__( Q )
+
+grant execute on Q to public
+`,
+			procName: "Q",
+			wantEnd:  6,
+		},
+	}
+	for _, tc := range cases {
+		parser := NewParser()
+		result, err := parser.ParseContent(tc.content)
+		if err != nil {
+			t.Fatalf("%s: parse failed: %v", tc.name, err)
+		}
+		if len(result.Procedures) != 1 {
+			t.Fatalf("%s: procedure count = %d, want 1 (%+v)", tc.name, len(result.Procedures), result.Procedures)
+		}
+		proc := result.Procedures[0]
+		if proc.ProcName != tc.procName {
+			t.Fatalf("%s: procedure name = %q, want %q", tc.name, proc.ProcName, tc.procName)
+		}
+		if proc.LineEnd != tc.wantEnd {
+			t.Fatalf("%s: line_end = %d, want %d (строка маркера)", tc.name, proc.LineEnd, tc.wantEnd)
+		}
+		if proc.BodyHash == "" {
+			t.Fatalf("%s: expected non-empty body hash", tc.name)
+		}
+	}
+}
+
+// 1.2: регрессия поглощения — «пробельный» X_ANYMODE закрывает First,
+// следующая create proc Second индексируется со своими параметрами и границами
+// (кейс MassDocumentInsert.SQL: потеря Add_Buffer2Document).
+func TestParseContent_SwallowNextProcRegression(t *testing.T) {
+	parser := NewParser()
+	content := `create proc First
+as
+begin
+	select 1
+end
+go
+X_ANYMODE( First )
+go
+
+create proc Second
+	@Param1 int,
+	@Param2 varchar(50)
+as
+/* Описание Second */
+begin
+	select 2
+end
+__END_PROCEDURE__(Second)
+go
+X_ANYMODE(Second)
+`
+
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(result.Procedures) != 2 {
+		t.Fatalf("procedure count = %d, want 2 (%+v)", len(result.Procedures), result.Procedures)
+	}
+
+	first := findProcByName(t, result.Procedures, "First")
+	if first.LineStart != 1 || first.LineEnd != 7 {
+		t.Fatalf("First: line range = %d..%d, want 1..7", first.LineStart, first.LineEnd)
+	}
+
+	second := findProcByName(t, result.Procedures, "Second")
+	if second.LineStart != 10 || second.LineEnd != 18 {
+		t.Fatalf("Second: line range = %d..%d, want 10..18", second.LineStart, second.LineEnd)
+	}
+	if len(second.Params) != 2 {
+		t.Fatalf("Second params count = %d, want 2 (%+v)", len(second.Params), second.Params)
+	}
+	if second.Params[0].Name != "Param1" || second.Params[0].Type != "int" {
+		t.Fatalf("Second param[0] = %+v, want Param1 int", second.Params[0])
+	}
+	if second.Params[1].Name != "Param2" || second.Params[1].Type != "varchar(50)" {
+		t.Fatalf("Second param[1] = %+v, want Param2 varchar(50)", second.Params[1])
+	}
+	if !strings.Contains(second.Description, "Описание Second") {
+		t.Fatalf("Second description = %q, want contains %q", second.Description, "Описание Second")
+	}
+}
+
+// 1.3: неявное закрытие на следующей декларации — First без маркеров
+// закрывается строкой перед create proc Second (line_end = line_start(Second) − 1).
+func TestParseContent_ImplicitCloseOnNextProcDeclaration(t *testing.T) {
+	parser := NewParser()
+	content := `create proc First
+as
+begin
+	select 1
+end
+go
+
+create proc Second
+as
+begin
+	select 2
+end
+X_ANYMODE(Second)`
+
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(result.Procedures) != 2 {
+		t.Fatalf("procedure count = %d, want 2 (%+v)", len(result.Procedures), result.Procedures)
+	}
+
+	first := findProcByName(t, result.Procedures, "First")
+	if first.LineStart != 1 || first.LineEnd != 7 {
+		t.Fatalf("First: line range = %d..%d, want 1..7 (неявное закрытие перед строкой 8)", first.LineStart, first.LineEnd)
+	}
+
+	second := findProcByName(t, result.Procedures, "Second")
+	if second.LineStart != 8 || second.LineEnd != 13 {
+		t.Fatalf("Second: line range = %d..%d, want 8..13", second.LineStart, second.LineEnd)
+	}
+}
+
+// 1.4а: парные __BEGIN_PROCEDURE__/__END_PROCEDURE__ закрываются END-маркером;
+// последующий X_ANYMODE(P) не порождает дубликат процедуры.
+func TestParseContent_PairedBeginEnd_NoDuplicateFromXAnyMode(t *testing.T) {
+	parser := NewParser()
+	content := `create proc P
+as
+	__BEGIN_PROCEDURE__(P)
+	select 1
+__END_PROCEDURE__(P)
+go
+X_ANYMODE(P)
+`
+
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(result.Procedures) != 1 {
+		t.Fatalf("procedure count = %d, want 1 (нет дубликата от X_ANYMODE) (%+v)", len(result.Procedures), result.Procedures)
+	}
+	proc := result.Procedures[0]
+	if proc.LineEnd != 5 {
+		t.Fatalf("line_end = %d, want 5 (строка __END_PROCEDURE__(P))", proc.LineEnd)
+	}
+}
+
+// 1.4б: единственная процедура без маркеров завершения закрывается по EOF.
+func TestParseContent_SingleProcNoMarkers_EOFClose(t *testing.T) {
+	parser := NewParser()
+	content := `create proc Solo
+as
+begin
+	select 1
+end`
+
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(result.Procedures) != 1 {
+		t.Fatalf("procedure count = %d, want 1 (%+v)", len(result.Procedures), result.Procedures)
+	}
+	proc := result.Procedures[0]
+	if proc.LineEnd != 5 {
+		t.Fatalf("line_end = %d, want 5 (EOF: число строк файла)", proc.LineEnd)
+	}
+}
+
+// 1.5: трёхпроцедурная структура контрольного файла MassDocumentInsert.SQL —
+// old-style с «пробельным» X_ANYMODE, поглощаемая create proc и макро-стиль.
+func TestParseContent_ControlFileStructure_ThreeProcs(t *testing.T) {
+	parser := NewParser()
+	content := `create proc OldStyle
+as
+begin
+	select 1
+end
+go
+X_ANYMODE( OldStyle )
+go
+
+create proc Swallowed
+	@P1 int,
+	@P2 varchar(50)
+as
+begin
+	select 2
+	__BEGIN_PROCEDURE__(Swallowed)
+end
+__END_PROCEDURE__(Swallowed)
+go
+X_ANYMODE(Swallowed)
+go
+
+create proc MacroStyle
+as
+	__BEGIN_PROCEDURE__(MacroStyle)
+	select 3
+__END_PROCEDURE__(MacroStyle)
+go
+X_ANYMODE(MacroStyle)
+`
+
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(result.Procedures) != 3 {
+		t.Fatalf("procedure count = %d, want 3 (%+v)", len(result.Procedures), result.Procedures)
+	}
+
+	oldStyle := findProcByName(t, result.Procedures, "OldStyle")
+	if oldStyle.LineStart != 1 || oldStyle.LineEnd != 7 {
+		t.Fatalf("OldStyle: line range = %d..%d, want 1..7", oldStyle.LineStart, oldStyle.LineEnd)
+	}
+
+	swallowed := findProcByName(t, result.Procedures, "Swallowed")
+	if swallowed.LineStart != 10 || swallowed.LineEnd != 18 {
+		t.Fatalf("Swallowed: line range = %d..%d, want 10..18", swallowed.LineStart, swallowed.LineEnd)
+	}
+	if len(swallowed.Params) != 2 {
+		t.Fatalf("Swallowed params count = %d, want 2 (%+v)", len(swallowed.Params), swallowed.Params)
+	}
+
+	macroStyle := findProcByName(t, result.Procedures, "MacroStyle")
+	if macroStyle.LineStart != 23 || macroStyle.LineEnd != 27 {
+		t.Fatalf("MacroStyle: line range = %d..%d, want 23..27", macroStyle.LineStart, macroStyle.LineEnd)
+	}
+}
+
+// 1.6: разделитель go — не терминатор процедуры: без маркеров завершения
+// процедура закрывается по EOF, а не строкой go.
+func TestParseContent_GoIsNotProcedureTerminator(t *testing.T) {
+	parser := NewParser()
+	content := `create proc P
+as
+begin
+	select 1
+end
+go
+
+grant execute on P to public`
+
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(result.Procedures) != 1 {
+		t.Fatalf("procedure count = %d, want 1 (%+v)", len(result.Procedures), result.Procedures)
+	}
+	proc := result.Procedures[0]
+	if proc.LineEnd != 8 {
+		t.Fatalf("line_end = %d, want 8 (EOF), а не 6 (строка go)", proc.LineEnd)
+	}
+}
+
+// 1.7: документирующий тест name-agnostic закрытия — первый распознанный
+// маркер закрывает текущую процедуру независимо от совпадения имени.
+func TestParseContent_NameAgnosticEndMarker(t *testing.T) {
+	parser := NewParser()
+	content := `create proc Real
+as
+begin
+	select 1
+end
+__END_PROCEDURE__(Foreign)`
+
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(result.Procedures) != 1 {
+		t.Fatalf("procedure count = %d, want 1 (%+v)", len(result.Procedures), result.Procedures)
+	}
+	proc := result.Procedures[0]
+	if proc.ProcName != "Real" {
+		t.Fatalf("procedure name = %q, want Real", proc.ProcName)
+	}
+	if proc.LineEnd != 6 {
+		t.Fatalf("line_end = %d, want 6 (маркер с чужим именем закрыл текущую процедуру)", proc.LineEnd)
+	}
+}
