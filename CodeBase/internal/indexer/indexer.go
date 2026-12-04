@@ -42,6 +42,11 @@ type Indexer struct {
 	config      *config.Config
 	errorLogger *log.Logger
 	shared      *indexerSharedState
+	// profile — пофайловый профилировщик; nil = профилирование выключено
+	// (замеров нет, накладных расходов ноль). Создаётся в New из
+	// [logging] per_file_profile_enabled, записи добавляет processFileCtx
+	// корневого индексера (клоны его не трогают).
+	profile *fileProfileCollector
 }
 
 // indexerSharedState — состояние, разделяемое между корневым Indexer и его
@@ -58,6 +63,10 @@ type indexerSharedState struct {
 	pendingJSCallRefs        []*PendingJSCallRef
 	pendingT01SubscriberRefs []*PendingT01SubscriberRef
 	pendingAPIMacroRefs      []*PendingAPIMacroRef
+	// Include-директивы, записанные файловыми транзакциями с NULL-резолвом:
+	// глобальный пакетный резолв — postProcessIncludeDirectives
+	// (change batch-include-resolution).
+	pendingIncludeRefs []*PendingIncludeRef
 	// Кэш ds_products: продуктов десятки, файлов — десятки тысяч,
 	// поэтому upsert в БД делаем только на промахе кэша.
 	dsProductMu    sync.Mutex
@@ -77,6 +86,7 @@ func newIndexerSharedState() *indexerSharedState {
 		pendingJSCallRefs:        make([]*PendingJSCallRef, 0),
 		pendingT01SubscriberRefs: make([]*PendingT01SubscriberRef, 0),
 		pendingAPIMacroRefs:      make([]*PendingAPIMacroRef, 0),
+		pendingIncludeRefs:       make([]*PendingIncludeRef, 0),
 		dsProductCache:           make(map[string]int64),
 		sourceRegistry:           newSourceRegistry(),
 	}
@@ -119,6 +129,17 @@ type PendingAPIMacroRef struct {
 	MacroType  string
 	TargetName string
 	LineNumber int
+}
+
+// PendingIncludeRef — include-директива, записанная файловой транзакцией с
+// NULL-резолвом. Кандидаты путей — уже в поисковой нормализации пакетного
+// резолва (store.NormalizeLookupPath: lower + '\'→'/' + TrimSpace), чтобы
+// lookup по ним совпадал с ключами store.FindLatestFileIDsByLowerPaths;
+// IncludePath хранится сырым — basename для H-fallback нормализуется на месте.
+type PendingIncludeRef struct {
+	DirectiveID int64
+	IncludePath string
+	Candidates  []string
 }
 
 type statsCollector struct {
@@ -294,6 +315,9 @@ func New(db *store.DB, cfg *config.Config) *Indexer {
 		config: cfg,
 		shared: newIndexerSharedState(),
 	}
+	if cfg.Logging.PerFileProfileEnabled {
+		idx.profile = newFileProfileCollector(cfg.Logging.PerFileProfileOut)
+	}
 
 	// Создаем файл для логирования ошибок в каталоге с исполняемым файлом
 	exePath, err := os.Executable()
@@ -412,6 +436,28 @@ func (idx *Indexer) snapshotPendingAPIMacroRefs() []*PendingAPIMacroRef {
 	defer idx.shared.pendingMu.Unlock()
 	refs := append([]*PendingAPIMacroRef(nil), idx.shared.pendingAPIMacroRefs...)
 	idx.shared.pendingAPIMacroRefs = nil
+	return refs
+}
+
+func (idx *Indexer) addPendingIncludeRef(directiveID int64, includePath string, candidates []string) {
+	normalized := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		normalized = append(normalized, store.NormalizeLookupPath(candidate))
+	}
+	idx.shared.pendingMu.Lock()
+	defer idx.shared.pendingMu.Unlock()
+	idx.shared.pendingIncludeRefs = append(idx.shared.pendingIncludeRefs, &PendingIncludeRef{
+		DirectiveID: directiveID,
+		IncludePath: includePath,
+		Candidates:  normalized,
+	})
+}
+
+func (idx *Indexer) snapshotPendingIncludeRefs() []*PendingIncludeRef {
+	idx.shared.pendingMu.Lock()
+	defer idx.shared.pendingMu.Unlock()
+	refs := append([]*PendingIncludeRef(nil), idx.shared.pendingIncludeRefs...)
+	idx.shared.pendingIncludeRefs = nil
 	return refs
 }
 
@@ -1691,9 +1737,20 @@ func (idx *Indexer) indexAPIMacros(ctx context.Context, path string, content str
 // processFile обрабатывает файл в одной транзакции: все batch-вставки
 // и SELECT-back резолвы файла идут через bound-tx (один COMMIT на файл
 // вместо COMMIT на каждый BatchInsert*). Клон разделяет с корневым
-// Indexer pending-состояние и кэши через shared.
+// Indexer pending-состояние и кэши через shared. При включённом
+// профилировании замеры TxProfile укладываются в коллектор записью на файл.
 func (idx *Indexer) processFileCtx(ctx context.Context, file fswalk.FileInfo, fileID int64, stats *model.ScanStats) error {
-	return idx.db.WithBatchTxCtx(ctx, func(txdb *store.DB) error {
+	if idx.profile == nil {
+		return idx.processFileTx(ctx, file, fileID, stats, nil)
+	}
+	prof := &store.TxProfile{}
+	err := idx.processFileTx(ctx, file, fileID, stats, prof)
+	idx.profile.addRecord(file, prof, stats)
+	return err
+}
+
+func (idx *Indexer) processFileTx(ctx context.Context, file fswalk.FileInfo, fileID int64, stats *model.ScanStats, prof *store.TxProfile) error {
+	return idx.db.WithBatchTxCtxProfiled(ctx, prof, func(txdb *store.DB) error {
 		fileIdx := &Indexer{
 			db:          txdb,
 			config:      idx.config,
@@ -1877,23 +1934,24 @@ func extractCanonicalDSProductFromPath(path string) string {
 	return ""
 }
 
+// saveIncludeDirective записывает include-директиву в файловой транзакции с
+// NULL-резолвом и регистрирует ссылку в pendingIncludeRefs. Резолв выполняется
+// пакетно в пост-обработке по полному состоянию files (порядконезависимость,
+// change batch-include-resolution): два точечных SELECT-резолва из per-file
+// транзакции удалены. Откат транзакции файла удаляет строку директивы
+// (INSERT в той же транзакции); UPDATE по отсутствующему id в пост-обработке
+// даёт 0 rows — чистка pending при откате не нужна.
 func (idx *Indexer) saveIncludeDirective(ctx context.Context, fileID int64, path string, includePath string, lineNum int) error {
-	var resolvedFileID interface{}
-	if id, err := idx.db.FindLatestFileIDByPaths(ctx, idx.buildIncludePathCandidates(path, includePath)); err == nil {
-		resolvedFileID = id
-	} else if err != dbsql.ErrNoRows {
-		return err
-	} else if id, err := idx.db.FindLatestHFileIDByNameLike(ctx, includePath); err == nil {
-		resolvedFileID = id
-	} else if err != dbsql.ErrNoRows {
+	var directiveID int64
+	if err := idx.db.QueryRowContext(ctx, `
+		INSERT INTO include_directives (file_id, include_path, resolved_file_id, line_number)
+		VALUES ($1, $2, NULL, $3)
+		RETURNING id
+	`, fileID, includePath, lineNum).Scan(&directiveID); err != nil {
 		return err
 	}
-
-	_, err := idx.db.ExecContext(ctx, `
-		INSERT INTO include_directives (file_id, include_path, resolved_file_id, line_number)
-		VALUES ($1, $2, $3, $4)
-	`, fileID, includePath, resolvedFileID, lineNum)
-	return err
+	idx.addPendingIncludeRef(directiveID, includePath, idx.buildIncludePathCandidates(path, includePath))
+	return nil
 }
 
 func (idx *Indexer) buildIncludePathCandidates(sourcePath string, includePath string) []string {

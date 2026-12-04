@@ -63,6 +63,13 @@ Scope flags: -p <dir> limits the walk to a directory inside root_path
 			effectiveParallel = cfg.Indexer.Parallel
 		}
 
+		// --profile-out разово перекрывает per_file_profile_out ДО
+		// indexer.New; при выключенном профилировании — предупреждение
+		// до старта прогона, файл не создаётся.
+		if profileOut != "" && !overrideProfileOut(cfg, profileOut) {
+			fmt.Fprintf(os.Stderr, "\nWarning: --profile-out is set, but per_file_profile_enabled = false in config; the profile dump is disabled.\n")
+		}
+
 		// Баннер — ДО NewDB/InitSchema (change update-startup-visibility):
 		// разовое применение миграций (CREATE INDEX по ~сотням тысяч строк)
 		// не создаёт тихое окно до баннера. Строка схемы — первая деталь
@@ -109,6 +116,7 @@ Scope flags: -p <dir> limits the walk to a directory inside root_path
 		finishedAt := time.Now()
 		fmt.Printf("\nUpdating completed: %s\n", finishedAt.Format("2006-01-02 15:04:05"))
 		printPipelineTimings(stats)
+		printProfileSummary(idx)
 		fmt.Printf("\nStats:\n")
 		fmt.Printf("  Files scanned:  %d\n", stats.FilesScanned)
 		fmt.Printf("  Files indexed:  %d\n", stats.FilesIndexed)
@@ -182,6 +190,7 @@ func init() {
 	updateCmd.Flags().StringVarP(&updatePath, "path", "p", "", "limit the walk to this directory inside root_path (identity: rel_path, product bindings and scan runs stay root-wide)")
 	updateCmd.Flags().StringVar(&updateFiles, "files", "", "index exactly the files from this list (one path per line; relative entries are resolved from root_path)")
 	updateCmd.Flags().IntVarP(&parallel, "parallel", "j", 4, "number of parallel workers")
+	updateCmd.Flags().StringVar(&profileOut, "profile-out", "", "per-file profile NDJSON dump path (overrides logging.per_file_profile_out; requires per_file_profile_enabled)")
 	rootCmd.AddCommand(updateCmd)
 }
 

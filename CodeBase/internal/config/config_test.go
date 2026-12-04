@@ -136,6 +136,59 @@ func TestSaveWritesCurrentConfig(t *testing.T) {
 	}
 }
 
+// TestLoadPerFileProfileKeys: per_file_profile_enabled/per_file_profile_out
+// читаются из [logging]; без ключей — нулевые дефолты (false/"").
+func TestLoadPerFileProfileKeys(t *testing.T) {
+	oldCfg := cfg
+	oldConfigFile := configFile
+	t.Cleanup(func() {
+		cfg = oldCfg
+		configFile = oldConfigFile
+	})
+
+	t.Run("explicit values", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "codebase.toml")
+		content := `root_path = "D:/repo"
+
+[logging]
+per_file_profile_enabled = true
+per_file_profile_out = "D:/tmp/profile.ndjson"
+`
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		SetConfigFile(path)
+		if err := Load(); err != nil {
+			t.Fatalf("Load returned error: %v", err)
+		}
+		got := Get()
+		if !got.Logging.PerFileProfileEnabled {
+			t.Fatal("PerFileProfileEnabled = false, want true")
+		}
+		if got.Logging.PerFileProfileOut != "D:/tmp/profile.ndjson" {
+			t.Fatalf("PerFileProfileOut = %q", got.Logging.PerFileProfileOut)
+		}
+	})
+
+	t.Run("defaults are off", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "codebase.toml")
+		if err := os.WriteFile(path, []byte("root_path = \"D:/repo\"\n"), 0644); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		SetConfigFile(path)
+		if err := Load(); err != nil {
+			t.Fatalf("Load returned error: %v", err)
+		}
+		got := Get()
+		if got.Logging.PerFileProfileEnabled {
+			t.Fatal("PerFileProfileEnabled = true, want false (opt-in)")
+		}
+		if got.Logging.PerFileProfileOut != "" {
+			t.Fatalf("PerFileProfileOut = %q, want empty", got.Logging.PerFileProfileOut)
+		}
+	})
+}
+
 func containsPattern(patterns []string, want string) bool {
 	for _, p := range patterns {
 		if p == want {

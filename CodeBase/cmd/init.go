@@ -114,6 +114,13 @@ Arguments:
 			effectiveParallel = cfg.Indexer.Parallel
 		}
 
+		// --profile-out разово перекрывает per_file_profile_out ДО
+		// indexer.New; при выключенном профилировании — предупреждение
+		// до старта прогона, файл не создаётся.
+		if profileOut != "" && !overrideProfileOut(cfg, profileOut) {
+			fmt.Fprintf(os.Stderr, "\nWarning: --profile-out is set, but per_file_profile_enabled = false in config; the profile dump is disabled.\n")
+		}
+
 		// Баннер — ДО NewDB/InitSchema (change update-startup-visibility):
 		// миграции схемы видимы, без тихого окна до баннера. Строка схемы —
 		// первая деталь ЕДИНОЙ prep-строки «preparing | ...» (без перевода
@@ -167,6 +174,7 @@ Arguments:
 		finishedAt := time.Now()
 		fmt.Printf("\nIndexing completed: %s\n", finishedAt.Format("2006-01-02 15:04:05"))
 		printPipelineTimings(stats)
+		printProfileSummary(idx)
 		fmt.Printf("\nStats:\n")
 		fmt.Printf("  Files scanned:  %d\n", stats.FilesScanned)
 		fmt.Printf("  Encoding refined: %d\n", stats.EncodingRefined)
@@ -235,5 +243,6 @@ func init() {
 	initCmd.Flags().StringVarP(&rootPath, "path", "p", "", "root path to scan")
 	initCmd.Flags().IntVarP(&parallel, "parallel", "j", 4, "number of parallel workers")
 	initCmd.Flags().BoolVar(&noConfirm, "yes", false, "skip confirmation prompts")
+	initCmd.Flags().StringVar(&profileOut, "profile-out", "", "per-file profile NDJSON dump path (overrides logging.per_file_profile_out; requires per_file_profile_enabled)")
 	rootCmd.AddCommand(initCmd)
 }

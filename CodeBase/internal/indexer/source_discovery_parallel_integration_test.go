@@ -121,9 +121,12 @@ func TestDiscovery_ParallelDetection_ReachesPoolSize(t *testing.T) {
 		t.Fatalf("max concurrent detections = %d, want exactly pool size 4", detector.maxConcurrent)
 	}
 
-	// Стадия discovery сброшена — строка счётчиков walk свободна.
-	if stage := collector.Snapshot().Stage; stage != "" {
-		t.Fatalf("stage after discovery = %q, want empty", stage)
+	// Stage после discovery остаётся занят prep-строкой (контракт после
+	// 2026-12-01-update-files-batch): между discovery и следующими prep-фазами
+	// нет пустого окна — ложный кадр «update | scanned=0» не рисуется;
+	// освобождает строку вызывающий код (init — runner.go:110, update — :368).
+	if stage := collector.Snapshot().Stage; !strings.HasPrefix(stage, "preparing: ") {
+		t.Fatalf("stage after discovery = %q, want prep-строка (preparing: ...)", stage)
 	}
 
 	// Все каталоги задетектированы и привязаны: 8 продуктов × 1 develop-линия.

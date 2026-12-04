@@ -2,36 +2,8 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"strings"
 )
-
-// FindLatestHFileIDByNameLike возвращает последний file id H-файла по имени include через LIKE.
-func (db *DB) FindLatestHFileIDByNameLike(ctx context.Context, fileName string) (int64, error) {
-	normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(fileName), `\`, "/"))
-	if normalized == "" {
-		return 0, sql.ErrNoRows
-	}
-
-	if idx := strings.LastIndex(normalized, "/"); idx >= 0 {
-		normalized = normalized[idx+1:]
-	}
-
-	var id int64
-	err := db.QueryRowContext(ctx, `
-		SELECT id
-		FROM files
-		WHERE LOWER(extension) = 'h'
-		  AND (LOWER(path) LIKE $1 OR LOWER(rel_path) LIKE $1)
-		ORDER BY id DESC
-		LIMIT 1
-	`, "%/"+normalized).Scan(&id)
-	if err != nil {
-		return 0, err
-	}
-
-	return id, nil
-}
 
 // FindHDefineIDsByFile возвращает id define-ов файла по имени и строке.
 func (db *DB) FindHDefineIDsByFile(ctx context.Context, fileID int64) (map[string]int64, error) {

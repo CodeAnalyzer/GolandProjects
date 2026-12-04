@@ -56,6 +56,11 @@ exclude_patterns = [
 [logging]
 command_enabled = true
 
+# Пофайловое профилирование индексации (init/update): раскладка parse_ms
+# по copy/query/exec/commit + CPU-остаток, сводка прогона после таймингов фаз.
+per_file_profile_enabled = false  # включить замеры (default: false — opt-in, при false накладных расходов нет)
+per_file_profile_out = ""         # путь NDJSON-дампа пофайловых записей (пусто = дамп выключен; разовый override флагом --profile-out)
+
 # Лимиты для query/rti/trc вызовов
 [query]
 default_limit = 100          # Лимит по умолчанию

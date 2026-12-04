@@ -82,6 +82,9 @@ func (idx *Indexer) runInitPipeline(ctx context.Context, rootPath string, parall
 	collector := &statsCollector{}
 	stopProgress := startProgressReporter(progressLabel, collector.Snapshot)
 	defer stopProgress()
+	// Дамп профилировщика финализируется на любом выходе пайплайна
+	// (в т.ч. при отмене — записанное остаётся в файле).
+	defer idx.closeProfile()
 
 	scanRunID, err := idx.db.CreateScanRun(ctx, rootPath)
 	if err != nil {
@@ -231,6 +234,9 @@ func (idx *Indexer) UpdateScopedStartedAt(ctx context.Context, identityRoot stri
 	collector.Add(func(s *model.ScanStats) { s.Stage = "preparing: starting" })
 	stopProgress := startProgressReporter("update", collector.Snapshot)
 	defer stopProgress()
+	// Дамп профилировщика финализируется на любом выходе пайплайна
+	// (в т.ч. при отмене — записанное остаётся в файле).
+	defer idx.closeProfile()
 
 	// scan_runs.root_path — корень конфигурации во всех режимах (D7):
 	// история прогонов сопоставима между полными и скоупированными прогонами.
@@ -598,6 +604,11 @@ func (idx *Indexer) removeLSASidecars() {
 // Каждая пост-обработка работает с разными типами relations и не конфликтует с другими.
 // DELETE выполняется до запуска горутин, чтобы не конкурировать с параллельными COPY INTO relations.
 func (idx *Indexer) runPostProcessingParallel(ctx context.Context, collector *statsCollector, parallel int) {
+	// Пакетный резолв include-директив — первым (до PAS/SQL-calls):
+	// к этому моменту все файлы прогона в files, include-граф готов для
+	// любых последующих потребителей (change batch-include-resolution).
+	idx.postProcessIncludeDirectives(ctx, collector)
+
 	if err := idx.db.DeleteSubscribesToEventRelations(ctx); err != nil {
 		idx.logError("<post-processing>", "Error deleting subscribes_to_event relations: %v", err)
 		collector.Add(func(stats *model.ScanStats) { stats.Errors++ })

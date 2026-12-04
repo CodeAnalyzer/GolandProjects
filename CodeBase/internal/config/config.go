@@ -91,6 +91,12 @@ type TRCConfig struct {
 
 type LoggingConfig struct {
 	CommandEnabled *bool `toml:"command_enabled"`
+	// PerFileProfileEnabled включает пофайловое профилирование индексации
+	// (default: false — opt-in; при false замеров и накладных расходов нет).
+	PerFileProfileEnabled bool `toml:"per_file_profile_enabled"`
+	// PerFileProfileOut — путь NDJSON-дампа пофайловых записей профиля
+	// (пусто = дамп выключен; работает только при включённом профилировании).
+	PerFileProfileOut string `toml:"per_file_profile_out"`
 }
 
 // MCPConfig конфигурация MCP-сервера
