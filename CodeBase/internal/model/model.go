@@ -436,6 +436,7 @@ type ScanStats struct {
 	MDFiles          int
 	YAMLFiles        int
 	LSTFiles         int // .lst-файлы, обработанные индексатором (канонические и ld_*; сущности — только ModuleTableInMemory.lst)
+	INCFiles         int // .inc-файлы, индексируемые PAS-пайплайном (unit-less фрагменты; сущности — под псевдо-юнитом)
 	SpecConfigs      int
 	SpecCapabilities int
 	SpecRequirements int

@@ -66,6 +66,15 @@ func TestMergeScanStatsAndCollector(t *testing.T) {
 		t.Fatalf("LSTFiles merge: got %d, want 6", dst5.LSTFiles)
 	}
 
+	// INCFiles суммируется: инкремент идёт в localStats воркеров
+	// (change pas-inc-include-graph)
+	dst6 := &model.ScanStats{INCFiles: 2}
+	src6 := &model.ScanStats{INCFiles: 9}
+	mergeScanStats(dst6, src6)
+	if dst6.INCFiles != 11 {
+		t.Fatalf("INCFiles merge: got %d, want 11", dst6.INCFiles)
+	}
+
 	c := &statsCollector{}
 	c.Add(func(stats *model.ScanStats) {
 		stats.FilesScanned = 7

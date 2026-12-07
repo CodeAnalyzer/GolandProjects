@@ -8,7 +8,7 @@ import (
 // TestPendingIncludeRefs_ConcurrentAddSnapshot: конкурентное добавление из
 // нескольких горутин под pendingMu не теряет записи; снапшот возвращает все
 // и очищает pending; повторный снапшот пуст; кандидаты приводятся к поисковой
-// нормализации (lower + '\'→'/' + TrimSpace).
+// нормализации (lower + '\'→'/' + TrimSpace) с сохранением уровня.
 func TestPendingIncludeRefs_ConcurrentAddSnapshot(t *testing.T) {
 	idx := &Indexer{shared: newIndexerSharedState()}
 
@@ -20,7 +20,7 @@ func TestPendingIncludeRefs_ConcurrentAddSnapshot(t *testing.T) {
 		go func(g int) {
 			defer wg.Done()
 			for i := 0; i < perGoroutine; i++ {
-				idx.addPendingIncludeRef(int64(g*perGoroutine+i), " X.H ", []string{"D:\\A\\B.H"})
+				idx.addPendingIncludeRef(int64(g*perGoroutine+i), " X.H ", []IncludePathCandidate{{Path: `D:\A\B.H`, Level: 2}})
 			}
 		}(g)
 	}
@@ -36,8 +36,8 @@ func TestPendingIncludeRefs_ConcurrentAddSnapshot(t *testing.T) {
 		if ref.IncludePath != " X.H " {
 			t.Errorf("IncludePath = %q, want сырое значение", ref.IncludePath)
 		}
-		if len(ref.Candidates) != 1 || ref.Candidates[0] != "d:/a/b.h" {
-			t.Errorf("кандидаты = %v, want [d:/a/b.h] (поисковая нормализация)", ref.Candidates)
+		if len(ref.Candidates) != 1 || ref.Candidates[0].Path != "d:/a/b.h" || ref.Candidates[0].Level != 2 {
+			t.Errorf("кандидаты = %v, want [{d:/a/b.h 2}] (поисковая нормализация + уровень)", ref.Candidates)
 		}
 	}
 	if len(seen) != len(refs) {

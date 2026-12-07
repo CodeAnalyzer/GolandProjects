@@ -131,6 +131,18 @@ type PendingAPIMacroRef struct {
 	LineNumber int
 }
 
+// IncludePathCandidate — кандидат точного резолва include-директивы в
+// исходном виде (нормализация выполняется при регистрации в pending).
+// Level — близость каталога-кандидата к каталогу источника: 0 — same-dir
+// и базовые кандидаты SQL-ветки, каждый шаг к предку источника добавляет
+// уровень; при нескольких совпадениях выбирается минимальный уровень,
+// при равенстве — максимальный id (SQL-кандидаты все level 0 — прежнее
+// правило max id).
+type IncludePathCandidate struct {
+	Path  string
+	Level int
+}
+
 // PendingIncludeRef — include-директива, записанная файловой транзакцией с
 // NULL-резолвом. Кандидаты путей — уже в поисковой нормализации пакетного
 // резолва (store.NormalizeLookupPath: lower + '\'→'/' + TrimSpace), чтобы
@@ -139,7 +151,7 @@ type PendingAPIMacroRef struct {
 type PendingIncludeRef struct {
 	DirectiveID int64
 	IncludePath string
-	Candidates  []string
+	Candidates  []IncludePathCandidate
 }
 
 type statsCollector struct {
@@ -187,6 +199,7 @@ func mergeScanStats(dst *model.ScanStats, src *model.ScanStats) {
 	dst.MDFiles += src.MDFiles
 	dst.YAMLFiles += src.YAMLFiles
 	dst.LSTFiles += src.LSTFiles
+	dst.INCFiles += src.INCFiles
 	dst.SpecConfigs += src.SpecConfigs
 	dst.SpecCapabilities += src.SpecCapabilities
 	dst.SpecRequirements += src.SpecRequirements
@@ -439,10 +452,13 @@ func (idx *Indexer) snapshotPendingAPIMacroRefs() []*PendingAPIMacroRef {
 	return refs
 }
 
-func (idx *Indexer) addPendingIncludeRef(directiveID int64, includePath string, candidates []string) {
-	normalized := make([]string, 0, len(candidates))
+func (idx *Indexer) addPendingIncludeRef(directiveID int64, includePath string, candidates []IncludePathCandidate) {
+	normalized := make([]IncludePathCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
-		normalized = append(normalized, store.NormalizeLookupPath(candidate))
+		normalized = append(normalized, IncludePathCandidate{
+			Path:  store.NormalizeLookupPath(candidate.Path),
+			Level: candidate.Level,
+		})
 	}
 	idx.shared.pendingMu.Lock()
 	defer idx.shared.pendingMu.Unlock()
@@ -1775,6 +1791,14 @@ func (idx *Indexer) processFileInTx(ctx context.Context, file fswalk.FileInfo, f
 			return err
 		}
 		stats.FilesIndexed++
+	case "INC":
+		// INC-фрагменты Diasoft — Pascal без unit-декларации: парсятся
+		// PAS-пайплайном (сущности — под псевдо-юнитом с именем файла).
+		stats.INCFiles++
+		if err := idx.parsePASFile(ctx, file, fileID, stats); err != nil {
+			return err
+		}
+		stats.FilesIndexed++
 	case "JS":
 		stats.JSFiles++
 		if err := idx.parseJSFile(ctx, file, fileID, stats); err != nil {
@@ -1954,15 +1978,30 @@ func (idx *Indexer) saveIncludeDirective(ctx context.Context, fileID int64, path
 	return nil
 }
 
-func (idx *Indexer) buildIncludePathCandidates(sourcePath string, includePath string) []string {
+// includeCandidateAncestorLevels — максимум уровней вверх по каталогам-
+// предкам источника для Intf-семейства кандидатов PAS-ветки.
+const includeCandidateAncestorLevels = 4
+
+// buildIncludePathCandidates строит кандидатов точного резолва include-
+// директивы с уровнями близости к каталогу источника. Ветвление по
+// расширению источника:
+//   - PAS/INC: same-dir (уровень 0) + Intf-семейство каталогов-предков
+//     источника (≤4 уровней вверх): <anc>/Intf/<base>,
+//     <anc>/Intf/{Required,Public,Private}/<base>, уровни 1-4. Bare-
+//     кандидата нет: покрытие подтверждено dry-run 2026-12-06.
+//   - прочие пайплайны (SQL/H/TPR/SMF): прежний набор — bare, same-dir,
+//     <parent>/Include/<base>, все уровень 0.
+func (idx *Indexer) buildIncludePathCandidates(sourcePath string, includePath string) []IncludePathCandidate {
 	normalizedInclude := strings.ReplaceAll(strings.TrimSpace(includePath), `\`, "/")
 	if normalizedInclude == "" {
 		return nil
 	}
 
+	baseDir := filepath.Dir(sourcePath)
+
 	seen := make(map[string]struct{})
-	candidates := make([]string, 0, 3)
-	addCandidate := func(candidate string) {
+	candidates := make([]IncludePathCandidate, 0, 8)
+	addCandidate := func(candidate string, level int) {
 		normalized := filepath.ToSlash(filepath.Clean(strings.TrimSpace(candidate)))
 		if normalized == "" {
 			return
@@ -1971,14 +2010,27 @@ func (idx *Indexer) buildIncludePathCandidates(sourcePath string, includePath st
 			return
 		}
 		seen[normalized] = struct{}{}
-		candidates = append(candidates, normalized)
+		candidates = append(candidates, IncludePathCandidate{Path: normalized, Level: level})
 	}
 
-	addCandidate(normalizedInclude)
-	baseDir := filepath.Dir(sourcePath)
-	addCandidate(filepath.Join(baseDir, normalizedInclude))
+	if ext := strings.ToLower(filepath.Ext(sourcePath)); ext == ".pas" || ext == ".inc" {
+		addCandidate(filepath.Join(baseDir, normalizedInclude), 0)
+		base := filepath.Base(normalizedInclude)
+		ancestor := baseDir
+		for level := 1; level <= includeCandidateAncestorLevels; level++ {
+			ancestor = filepath.Dir(ancestor)
+			addCandidate(filepath.Join(ancestor, "Intf", base), level)
+			addCandidate(filepath.Join(ancestor, "Intf", "Required", base), level)
+			addCandidate(filepath.Join(ancestor, "Intf", "Public", base), level)
+			addCandidate(filepath.Join(ancestor, "Intf", "Private", base), level)
+		}
+		return candidates
+	}
+
+	addCandidate(normalizedInclude, 0)
+	addCandidate(filepath.Join(baseDir, normalizedInclude), 0)
 	parentDir := filepath.Dir(baseDir)
-	addCandidate(filepath.Join(parentDir, "Include", filepath.Base(normalizedInclude)))
+	addCandidate(filepath.Join(parentDir, "Include", filepath.Base(normalizedInclude)), 0)
 
 	return candidates
 }

@@ -125,18 +125,91 @@ func TestCloneInt64Map(t *testing.T) {
 func TestBuildIncludePathCandidates(t *testing.T) {
 	idx := &Indexer{}
 
-	candidates := idx.buildIncludePathCandidates("/repo/scripts/Main.sql", "Common.inc")
-	if len(candidates) == 0 {
+	// SQL-ветка: прежний набор (bare, same-dir, <parent>/Include), все level 0.
+	sqlCandidates := idx.buildIncludePathCandidates("/repo/scripts/Main.sql", "Common.inc")
+	if len(sqlCandidates) == 0 {
 		t.Fatalf("candidates should not be empty")
 	}
-	foundCommon := false
-	for _, c := range candidates {
-		if c == "Common.inc" || c == "scripts/Common.inc" || filepath.ToSlash(filepath.Join("scripts", "Common.inc")) == c {
-			foundCommon = true
+	sqlPaths := map[string]int{}
+	for _, c := range sqlCandidates {
+		sqlPaths[c.Path] = c.Level
+	}
+	sameDir := filepath.ToSlash(filepath.Join("/repo/scripts", "Common.inc"))
+	for _, want := range []string{"Common.inc", sameDir, "/repo/Include/Common.inc"} {
+		if _, ok := sqlPaths[want]; !ok {
+			t.Fatalf("SQL-ветка: кандидат %q отсутствует в %#v", want, sqlCandidates)
+		}
+		if sqlPaths[want] != 0 {
+			t.Fatalf("SQL-ветка: кандидат %q level = %d, want 0", want, sqlPaths[want])
 		}
 	}
-	if !foundCommon {
-		t.Fatalf("expected Common.inc candidate in %#v", candidates)
+	if len(sqlCandidates) != 3 {
+		t.Fatalf("SQL-ветка: кандидатов = %d, want 3 (без дублей)", len(sqlCandidates))
+	}
+
+	// PAS-ветка: same-dir (level 0) + Intf-семейство предков ≤4 уровней.
+	pasCandidates := idx.buildIncludePathCandidates("/repo/Client/Accrual/x.pas", "IREM.inc")
+	type wantCandidate struct {
+		path  string
+		level int
+	}
+	pasPaths := map[string]int{}
+	for _, c := range pasCandidates {
+		if _, dup := pasPaths[c.Path]; dup {
+			t.Fatalf("PAS-ветка: дубликат кандидата %q", c.Path)
+		}
+		pasPaths[c.Path] = c.Level
+	}
+	wantPaths := map[string]wantCandidate{
+		"/repo/Client/Accrual/IREM.inc": {level: 0},
+		// level 1: родитель Accrual → Client
+		"/repo/Client/Intf/IREM.inc":          {level: 1},
+		"/repo/Client/Intf/Required/IREM.inc": {level: 1},
+		"/repo/Client/Intf/Public/IREM.inc":   {level: 1},
+		"/repo/Client/Intf/Private/IREM.inc":  {level: 1},
+		// level 2: Client → repo
+		"/repo/Intf/IREM.inc":          {level: 2},
+		"/repo/Intf/Required/IREM.inc": {level: 2},
+		// level 3: repo → корень; level 4 дедуплицируется (Dir корня = корень)
+		"/Intf/Required/IREM.inc": {level: 3},
+	}
+	for path, want := range wantPaths {
+		level, ok := pasPaths[path]
+		if !ok {
+			t.Fatalf("PAS-ветка: кандидат %q отсутствует в %#v", path, pasCandidates)
+		}
+		if level != want.level {
+			t.Fatalf("PAS-ветка: кандидат %q level = %d, want %d", path, level, want.level)
+		}
+	}
+	// Bare-кандидата в PAS-ветке нет.
+	if _, ok := pasPaths["IREM.inc"]; ok {
+		t.Fatalf("PAS-ветка: bare-кандидат IREM.inc не должен генерироваться")
+	}
+	// 1 same-dir + уровни 1-3 по 4 варианта (уровень 4 дедуплицирован) = 13.
+	if len(pasCandidates) != 1+3*4 {
+		t.Fatalf("PAS-ветка: кандидатов = %d, want 13", len(pasCandidates))
+	}
+
+	// INC-хост — та же ветка, что и PAS.
+	incCandidates := idx.buildIncludePathCandidates("/repo/Client/Accrual/host.inc", "IREM.inc")
+	if len(incCandidates) != len(pasCandidates) {
+		t.Fatalf("INC-хост: кандидатов = %d, want %d (как PAS)", len(incCandidates), len(pasCandidates))
+	}
+
+	// Подпуть в include-пути: same-dir-кандидат — <dir-хоста>/<подпуть>.
+	subCandidates := idx.buildIncludePathCandidates("/repo/Client/Accrual/x.pas", "Sub/IREM.inc")
+	foundSub := false
+	for _, c := range subCandidates {
+		if c.Path == "/repo/Client/Accrual/Sub/IREM.inc" && c.Level == 0 {
+			foundSub = true
+		}
+		if c.Path == "/repo/Client/Intf/Sub/IREM.inc" {
+			t.Fatalf("Intf-кандидат должен использовать basename, без подпути: %q", c.Path)
+		}
+	}
+	if !foundSub {
+		t.Fatalf("same-dir кандидат с подпутём не найден в %#v", subCandidates)
 	}
 
 	if candidates := idx.buildIncludePathCandidates("/repo/scripts/Main.sql", ""); candidates != nil {

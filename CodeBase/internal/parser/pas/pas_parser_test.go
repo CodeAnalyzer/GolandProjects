@@ -306,3 +306,234 @@ func TestExtractSQLFromLine(t *testing.T) {
 		t.Fatalf("unexpected extracted tables: %+v", result.Tables)
 	}
 }
+
+func TestParseContent_ExtractsIncludeDirectives(t *testing.T) {
+	content := `unit ClientMain;
+
+interface
+
+{$I KERNEL.INC}
+
+uses
+  Windows;
+
+implementation
+
+{$i core.inc}
+
+{$Include Intf.inc}
+
+procedure TClient.Run;
+begin
+  {$I Local.inc} // trailing comment
+  DoSomething;
+end;
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+
+	want := []model.IncludeRef{
+		{IncludePath: "KERNEL.INC", LineNumber: 5},
+		{IncludePath: "core.inc", LineNumber: 12},
+		{IncludePath: "Intf.inc", LineNumber: 14},
+		{IncludePath: "Local.inc", LineNumber: 18},
+	}
+	if !reflect.DeepEqual(result.Includes, want) {
+		t.Fatalf("includes = %#v, want %#v", result.Includes, want)
+	}
+}
+
+func TestParseContent_IncludeDirectiveInCommentNotExtracted(t *testing.T) {
+	content := `unit ClientMain;
+
+interface
+
+{
+  commented out: {$I old.inc}
+}
+
+(*
+  paren comment: {$I legacy.inc}
+*)
+
+// line comment: {$I inline.inc}
+
+implementation
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+
+	if len(result.Includes) != 0 {
+		t.Fatalf("includes = %#v, want empty", result.Includes)
+	}
+}
+
+func TestParseContent_IncludeDirectiveEdgeCases(t *testing.T) {
+	content := `unit ClientMain;
+
+interface
+
+{$I }
+{$INCLUDE }
+(*$I ParenForm.inc*)
+{$I+}
+{$I-}
+{$IOCHECKS ON}
+{$DEFINE FOO}
+
+implementation
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+
+	if len(result.Includes) != 0 {
+		t.Fatalf("includes = %#v, want empty", result.Includes)
+	}
+}
+
+func TestParseContent_IncludeDirectiveInsideStringLiteralNotExtracted(t *testing.T) {
+	content := `unit CodeGen;
+
+interface
+
+implementation
+
+procedure Emit;
+begin
+  Add('{$I dc.inc}');
+  Add('it''s'); {$I real.inc}
+  Add('{$INCLUDE other.inc}');
+  {$INCLUDE tail.inc}
+end;
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+
+	want := []model.IncludeRef{
+		{IncludePath: "real.inc", LineNumber: 10},
+		{IncludePath: "tail.inc", LineNumber: 12},
+	}
+	if !reflect.DeepEqual(result.Includes, want) {
+		t.Fatalf("includes = %#v, want %#v", result.Includes, want)
+	}
+}
+
+func TestParseContent_NoIncludeDirectives(t *testing.T) {
+	content := `unit PlainUnit;
+
+interface
+
+type
+  TPlain = class
+  public
+    procedure Run;
+  end;
+
+implementation
+
+procedure TPlain.Run;
+begin
+end;
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+
+	if result.Includes == nil {
+		t.Fatalf("Includes must be non-nil empty slice")
+	}
+	if len(result.Includes) != 0 {
+		t.Fatalf("includes = %#v, want empty", result.Includes)
+	}
+}
+
+func TestParseContent_UnitLessFragment(t *testing.T) {
+	content := `{$I Required0.inc}
+
+type
+  TDemo = class(TObject)
+  private
+    FName: string;
+  public
+    procedure Run;
+    function GetName: string;
+  end;
+
+procedure TDemo.Run;
+begin
+end;
+
+function TDemo.GetName: string;
+begin
+  Result := FName;
+end;`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+
+	if len(result.Units) != 0 {
+		t.Fatalf("units = %#v, want empty for unit-less fragment", result.Units)
+	}
+	if len(result.Includes) != 1 || result.Includes[0].IncludePath != "Required0.inc" {
+		t.Fatalf("includes = %#v, want single Required0.inc", result.Includes)
+	}
+
+	var class *model.PASClass
+	for _, item := range result.Classes {
+		if item.ClassName == "TDemo" {
+			class = item
+			break
+		}
+	}
+	if class == nil {
+		t.Fatalf("TDemo class not parsed in unit-less fragment")
+	}
+	if class.ParentClass != "TObject" {
+		t.Fatalf("TDemo parent = %q, want TObject", class.ParentClass)
+	}
+
+	methods := map[string]bool{}
+	for _, method := range result.Methods {
+		if method.ClassName == "TDemo" {
+			methods[method.MethodName] = true
+		}
+	}
+	if !methods["Run"] || !methods["GetName"] {
+		t.Fatalf("TDemo methods = %#v, want Run and GetName", methods)
+	}
+
+	fields := map[string]string{}
+	for _, field := range result.Fields {
+		fields[field.FieldName] = field.FieldType
+	}
+	if fields["FName"] != "string" {
+		t.Fatalf("fields = %#v, want FName: string", fields)
+	}
+}

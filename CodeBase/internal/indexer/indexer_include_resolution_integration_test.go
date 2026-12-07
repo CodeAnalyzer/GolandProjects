@@ -187,7 +187,7 @@ func TestIncludeResolution_PostProcessDirect(t *testing.T) {
 	// Ошибка этапа: отменённый контекст — директивы остаются NULL.
 	idx.shared.pendingMu.Lock()
 	idx.shared.pendingIncludeRefs = []*PendingIncludeRef{
-		{DirectiveID: dExact, IncludePath: "common.h", Candidates: []string{"direct/common.h"}},
+		{DirectiveID: dExact, IncludePath: "common.h", Candidates: []IncludePathCandidate{{Path: "direct/common.h"}}},
 	}
 	idx.shared.pendingMu.Unlock()
 
@@ -205,9 +205,9 @@ func TestIncludeResolution_PostProcessDirect(t *testing.T) {
 	// Живой контекст: точный резолв, H-fallback и NULL для отсутствующей цели.
 	idx.shared.pendingMu.Lock()
 	idx.shared.pendingIncludeRefs = []*PendingIncludeRef{
-		{DirectiveID: dExact, IncludePath: "common.h", Candidates: []string{"direct/common.h"}},
-		{DirectiveID: dFallback, IncludePath: "no_dir/ghost.h", Candidates: []string{"no_dir/ghost.h"}},
-		{DirectiveID: dMissing, IncludePath: "nowhere.h", Candidates: []string{"nowhere.h"}},
+		{DirectiveID: dExact, IncludePath: "common.h", Candidates: []IncludePathCandidate{{Path: "direct/common.h"}}},
+		{DirectiveID: dFallback, IncludePath: "no_dir/ghost.h", Candidates: []IncludePathCandidate{{Path: "no_dir/ghost.h"}}},
+		{DirectiveID: dMissing, IncludePath: "nowhere.h", Candidates: []IncludePathCandidate{{Path: "nowhere.h"}}},
 	}
 	idx.shared.pendingMu.Unlock()
 

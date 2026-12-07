@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -844,11 +845,28 @@ func (idx *Indexer) parsePASFile(ctx context.Context, file fswalk.FileInfo, file
 		return fmt.Errorf("failed to parse PAS file: %w", err)
 	}
 
-	if len(result.Units) == 0 {
-		return nil
+	// Include-директивы {$I}/{$INCLUDE} записываются до раннего выхода по
+	// юниту: unit-less хосты (.inc) обязаны записать свои директивы.
+	for _, inc := range result.Includes {
+		if err := idx.saveIncludeDirective(ctx, fileID, path, inc.IncludePath, inc.LineNumber); err != nil {
+			return fmt.Errorf("failed to save include directive %q: %w", inc.IncludePath, err)
+		}
 	}
 
-	unit := result.Units[0]
+	unit := pasUnitWithNonEmptyName(result.Units)
+	if unit == nil {
+		if !hasPASEntities(result) {
+			return nil
+		}
+		// Псевдо-юнит для unit-less фрагмента (.inc): резолв id сущностей
+		// скоуплен юнитом, без записи в pas_units сущности не индексируются.
+		// Имя — basename с расширением: идентификаторы Pascal не содержат
+		// точек, коллизий с реальными юнитами нет.
+		unit = &model.PASUnit{
+			UnitName:  filepath.Base(path),
+			LineStart: 1,
+		}
+	}
 	unit.FileID = fileID
 	if err := idx.db.BatchInsertPASUnits(ctx, []*model.PASUnit{unit}, idx.config.Indexer.BatchSize); err != nil {
 		return fmt.Errorf("failed to save PAS unit: %w", err)
@@ -1015,16 +1033,9 @@ func (idx *Indexer) parsePASFile(ctx context.Context, file fswalk.FileInfo, file
 		tablesByLine[table.LineNumber] = append(tablesByLine[table.LineNumber], table.TableName)
 	}
 
-	unitName := ""
-	for _, unit := range result.Units {
-		if unit == nil {
-			continue
-		}
-		unitName = strings.TrimSpace(unit.UnitName)
-		if unitName != "" {
-			break
-		}
-	}
+	// unitName — имя выбранного юнита (реального или псевдо-): для global-
+	// фрагментов это componentName.
+	unitName := strings.TrimSpace(unit.UnitName)
 
 	fragmentsBatch := make([]*model.QueryFragment, 0, len(result.SQLFragments))
 	for _, fragment := range result.SQLFragments {
@@ -1082,4 +1093,29 @@ func (idx *Indexer) parsePASFile(ctx context.Context, file fswalk.FileInfo, file
 	}
 
 	return nil
+}
+
+// pasUnitWithNonEmptyName возвращает первый юнит с непустым именем либо nil.
+// У unit-less фрагментов (.inc) Units пуст; interface/uses-фрагменты дают
+// юнит с пустым именом — оба случая требуют псевдо-юнита.
+func pasUnitWithNonEmptyName(units []*model.PASUnit) *model.PASUnit {
+	for _, unit := range units {
+		if unit == nil {
+			continue
+		}
+		if strings.TrimSpace(unit.UnitName) != "" {
+			return unit
+		}
+	}
+	return nil
+}
+
+// hasPASEntities сообщает, есть ли в результате сущности, которые иначе
+// потеряются при раннем выходе без юнита: classes/methods/fields/
+// query_fragments и SQL-таблицы (вставляются после создания юнита). INC без
+// таких сущностей (например только const) псевдо-юнита не создаёт.
+func hasPASEntities(result *pasparser.ParseResult) bool {
+	return len(result.Classes) > 0 || len(result.Methods) > 0 ||
+		len(result.Fields) > 0 || len(result.SQLFragments) > 0 ||
+		len(result.Tables) > 0
 }

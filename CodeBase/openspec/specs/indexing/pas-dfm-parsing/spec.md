@@ -139,9 +139,98 @@ pending-резолв классов в постобработке SHALL NOT ме
 - **THEN** символы метода файла пересозданы каскадным удалением и повторной вставкой с актуальным `owner_name`
 - **AND** отдельный reconcile `owner_name` не требуется
 
+### Requirement: Диспетчеризация INC через PAS-пайплайн
+
+Система SHALL индексировать файлы с расширением `.inc` через PAS-пайплайн:
+контент INC-файла парсится Pascal-парсером наравне с PAS. Для фрагмента
+без unit-декларации (unit-less) с извлечёнными сущностями система SHALL
+создавать запись псевдо-юнита в `pas_units` — имя файла с расширением и
+детерминированная строка начала, — под которой хранятся
+classes/methods/fields и SQL-фрагменты, как у обычного PAS; INC без
+сущностей псевдо-юнита не создаёт. Прочие механики PAS-пайплайна (связи
+PAS↔DFM, символы) применяются к INC-файлам без изменений. Счётчик
+`INCFiles` SHALL инкрементироваться для каждого индексируемого `.inc`,
+учитывать слияние статистики параллельных воркеров и попадать в
+статистику прогона наравне с прочими языковыми счётчиками.
+
+#### Scenario: INC с классом и методами
+
+- **GIVEN** INC-файл `CLS_TDemo.inc` с фрагментом `type TDemo = class(TObject) procedure Run; end;` и без unit-строки
+- **WHEN** выполняется индексация файла
+- **THEN** создана запись `pas_units` с именем `CLS_TDemo.inc` (псевдо-юнит)
+- **AND** класс `TDemo` сохранён в `pas_classes` с привязкой к INC-файлу и псевдо-юниту
+- **AND** методы класса сохранены в `pas_methods`
+
+#### Scenario: INC только с константами
+
+- **GIVEN** INC-файл, содержащий только const-декларации
+- **WHEN** выполняется индексация файла
+- **THEN** файл учтён в счётчиках `INCFiles` и `FilesIndexed`
+- **AND** сущностей и псевдо-юнита от файла не создано, ошибок нет
+
+#### Scenario: Счётчик переживает слияние воркеров
+
+- **GIVEN** параллельный прогон, несколько воркеров проиндексировали `.inc`-файлы
+- **WHEN** выполняется слияние статистики воркеров
+- **THEN** суммарный `INCFiles` равен общему числу проиндексированных INC-файлов
+- **AND** счётчик виден в итоговой статистике прогона
+
+#### Scenario: Инкрементальный update изменённого INC
+
+- **GIVEN** ранее проиндексированный `.inc`-файл изменён на диске
+- **WHEN** выполняется инкрементальный `update`
+- **THEN** сущности старого поколения файла удалены (каскад), новые записаны
+
+### Requirement: Извлечение include-директив {$I} из PAS и INC
+
+Система SHALL извлекать из PAS- и INC-файлов директивы `{$I <путь>}` и
+`{$INCLUDE <путь>}` (ключевое слово регистронезависимо, путь — текст до
+закрывающей скобки) и записывать их в include-контур: строка в
+`include_directives` с привязкой к файлу-хосту, include-путём и номером
+строки; `resolved_file_id` на момент записи SHALL быть NULL (резолв
+выполняется пакетно, см. capability include-resolution). Извлечение и запись
+директив SHALL выполняться независимо от наличия unit-декларации в
+хост-файле (unit-less INC-хосты записывают свои директивы). Директивы
+скобочной формы `(*$I*)`, а также значения с пустым путём SHALL
+игнорироваться без ошибок. Хосты без include-директив обрабатываются как
+раньше — новых строк `include_directives` не создают.
+
+#### Scenario: PAS-хост с директивой
+
+- **GIVEN** PAS-файл со строкой `{$I KERNEL.INC}` на строке 9
+- **WHEN** выполняется индексация файла
+- **THEN** создана строка `include_directives`: файл-хост, include_path `KERNEL.INC`, line_number 9
+- **AND** `resolved_file_id` на момент записи NULL
+
+#### Scenario: Вложенная директива в INC
+
+- **GIVEN** INC-файл с директивой `{$INCLUDE Required2.inc}`
+- **WHEN** выполняется индексация файла
+- **THEN** строка `include_directives` создана с файлом-хостом INC-файла
+
+#### Scenario: Регистр ключевого слова не важен
+
+- **GIVEN** PAS-файл с директивами `{$i core.inc}` и `{$Include Intf.inc}`
+- **WHEN** выполняется индексация файла
+- **THEN** обе директивы извлечены
+
+#### Scenario: Хост без директив
+
+- **GIVEN** PAS-файл без `{$I}`/`{$INCLUDE}`
+- **WHEN** выполняется индексация файла
+- **THEN** строк `include_directives` от файла не создано
+- **AND** прочее поведение файла не изменилось
+
+#### Scenario: Директива в комментарии не извлекается
+
+- **GIVEN** PAS-файл, где `{$I old.inc}` стоит внутри `//`-комментария
+  или внутри многострочного `{ ... }`-блока комментариев
+- **WHEN** выполняется индексация файла
+- **THEN** строка `include_directives` для `old.inc` не создана
+
 ## Related code
 
-- `internal/parser/pas/pas_parser.go` — `Parse`, извлечение units, classes, methods, fields, SQL fragments, `resolvePasStringExpr`, `trackStringAssignment`
+- `internal/parser/pas/pas_parser.go` — `Parse`, извлечение units, classes, methods, fields, SQL fragments, include-директив `{$I}`/`{$INCLUDE}`, `resolvePasStringExpr`, `trackStringAssignment`
 - `internal/parser/dfm/` — DFM-парсер: forms, components, captions
 - `internal/indexer/indexer_sql_pas.go` — `parsePASFile`, `parseDFMFile`
 - `internal/indexer/indexer_postprocess_pas.go` — постобработка: `postProcessPASPending`, batch-резолв связей

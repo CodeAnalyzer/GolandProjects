@@ -74,9 +74,11 @@ var (
 	sqlKeywordDetectRe  = regexp.MustCompile(`(?i)\b(SELECT\b.*\bFROM|INSERT\s+INTO|UPDATE\s+[A-Za-z_#][A-Za-z0-9_#]*\s+SET|DELETE\s+FROM|FROM\s+[A-Za-z_#][A-Za-z0-9_#]*|JOIN\s+[A-Za-z_#][A-Za-z0-9_#]*|WHERE\b|GROUP\s+BY|ORDER\s+BY|HAVING\b|UNION\b|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|EXEC(?:UTE)?\s+[A-Za-z_#][A-Za-z0-9_#]*)`)
 
 	directiveRe = regexp.MustCompile(`(?i)^\s*\{\$.*\}\s*$`)
-	asmRe       = regexp.MustCompile(`(?i)^\s*asm\s*$`)
-	endRe       = regexp.MustCompile(`(?i)^\s*end\s*;?\s*$`)
-	beginRe     = regexp.MustCompile(`(?i)^\s*begin\s*$`)
+	// include-директивы {$I <путь>} / {$INCLUDE <путь>}; скобочная форма (*$I*) не поддерживается
+	includeDirectiveRe = regexp.MustCompile(`(?i)\{\$(?:I|INCLUDE)\s+([^}]*)\}`)
+	asmRe              = regexp.MustCompile(`(?i)^\s*asm\s*$`)
+	endRe              = regexp.MustCompile(`(?i)^\s*end\s*;?\s*$`)
+	beginRe            = regexp.MustCompile(`(?i)^\s*begin\s*$`)
 
 	// parserHelperRegexes используются при нормализации строк и парсинге констант.
 	directiveStripRe = regexp.MustCompile(`\{\$[^}]*\}`)
@@ -157,10 +159,11 @@ type Parser struct {
 	sqlKeywordDetectRe  *regexp.Regexp
 
 	// Директивы
-	directiveRe *regexp.Regexp
-	asmRe       *regexp.Regexp
-	endRe       *regexp.Regexp
-	beginRe     *regexp.Regexp
+	directiveRe        *regexp.Regexp
+	includeDirectiveRe *regexp.Regexp
+	asmRe              *regexp.Regexp
+	endRe              *regexp.Regexp
+	beginRe            *regexp.Regexp
 }
 
 func normalizeMethodName(name string) string {
@@ -258,6 +261,7 @@ type ParseResult struct {
 	Calls        []string
 	Tables       []*model.SQLTable
 	DFMQueries   []*model.DFMQuery // SQL из DFM-объектов
+	Includes     []model.IncludeRef
 	Errors       []ParseError
 }
 
@@ -362,10 +366,28 @@ func NewParser() *Parser {
 		parenCommentEndRe:     parenCommentEndRe,
 		sqlKeywordDetectRe:    sqlKeywordDetectRe,
 		directiveRe:           directiveRe,
+		includeDirectiveRe:    includeDirectiveRe,
 		asmRe:                 asmRe,
 		endRe:                 endRe,
 		beginRe:               beginRe,
 	}
+}
+
+// insidePasStringLiteral сообщает, находится ли позиция pos внутри строкового
+// литерала Pascal. Строки в Pascal не переносятся на следующую строку, поэтому
+// подсчёт кавычек в пределах одной строки достаточен; удвоенные кавычки (”)
+// дают чётное число и не искажают результат.
+func insidePasStringLiteral(line string, pos int) bool {
+	if pos > len(line) {
+		pos = len(line)
+	}
+	quotes := 0
+	for i := 0; i < pos; i++ {
+		if line[i] == '\'' {
+			quotes++
+		}
+	}
+	return quotes%2 == 1
 }
 
 func stripInlinePasComments(line string) string {
@@ -450,6 +472,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		SQLFragments: make([]*model.SQLFragment, 0),
 		Calls:        make([]string, 0),
 		Tables:       make([]*model.SQLTable, 0),
+		Includes:     make([]model.IncludeRef, 0),
 		Errors:       make([]ParseError, 0),
 	}
 
@@ -1250,6 +1273,19 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 
 		if p.commentLineRe.MatchString(rawTrimmed) {
 			continue
+		}
+		// Извлечение {$I}/{$INCLUDE} по сырой строке — обязательно до гварда
+		// directiveRe: чистая строка-директива уходит в continue до стриппинга
+		// комментариев, и экстрактор после стриппинга получит пустой результат.
+		// Позиция внутри строкового литерала ('...{$I x}...') — не директива.
+		if loc := p.includeDirectiveRe.FindStringSubmatchIndex(line); loc != nil {
+			includePath := strings.TrimSpace(line[loc[2]:loc[3]])
+			if includePath != "" && !insidePasStringLiteral(line, loc[0]) {
+				result.Includes = append(result.Includes, model.IncludeRef{
+					IncludePath: includePath,
+					LineNumber:  lineNum,
+				})
+			}
 		}
 		if p.directiveRe.MatchString(rawTrimmed) {
 			continue
