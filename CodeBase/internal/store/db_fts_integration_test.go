@@ -48,7 +48,7 @@ func TestDescriptionSearchSchemaColumnsAndIndexes(t *testing.T) {
 	}
 }
 
-func TestBackfillAPIContractSearchVectors(t *testing.T) {
+func TestBackfillSearchVectors_APIContracts(t *testing.T) {
 	db := testutil.Open(t)
 	ctx := context.Background()
 	var scanRunID, fileID, contractID int64
@@ -70,8 +70,8 @@ func TestBackfillAPIContractSearchVectors(t *testing.T) {
 	}
 
 	// Бэкфилл заполняет вектор без переиндексации
-	if err := db.BackfillAPIContractSearchVectors(ctx); err != nil {
-		t.Fatalf("BackfillAPIContractSearchVectors: %v", err)
+	if err := db.BackfillSearchVectors(ctx); err != nil {
+		t.Fatalf("BackfillSearchVectors: %v", err)
 	}
 	var vectorText string
 	if err := db.QueryRow(`SELECT search_vector::text FROM api_contracts WHERE id = $1`, contractID).Scan(&vectorText); err != nil {
@@ -93,7 +93,7 @@ func TestBackfillAPIContractSearchVectors(t *testing.T) {
 	if _, err := db.Exec(`UPDATE api_contracts SET search_vector = to_tsvector('simple', 'sentinel') WHERE id = $1`, contractID); err != nil {
 		t.Fatalf("set sentinel vector: %v", err)
 	}
-	if err := db.BackfillAPIContractSearchVectors(ctx); err != nil {
+	if err := db.BackfillSearchVectors(ctx); err != nil {
 		t.Fatalf("second backfill: %v", err)
 	}
 	if err := db.QueryRow(`SELECT search_vector::text FROM api_contracts WHERE id = $1`, contractID).Scan(&vectorText); err != nil {
@@ -104,7 +104,7 @@ func TestBackfillAPIContractSearchVectors(t *testing.T) {
 	}
 }
 
-func TestEnsureDescriptionSearchVectors_ProcedureNameOverDescription(t *testing.T) {
+func TestBackfillSearchVectors_ProcedureNameOverDescription(t *testing.T) {
 	db := testutil.Open(t)
 	ctx := context.Background()
 	var scanRunID, fileID int64
@@ -124,8 +124,8 @@ func TestEnsureDescriptionSearchVectors_ProcedureNameOverDescription(t *testing.
 	if err := db.BatchInsertSQLProcedures(ctx, procedures, 100); err != nil {
 		t.Fatalf("BatchInsertSQLProcedures: %v", err)
 	}
-	if err := db.EnsureDescriptionSearchVectors(ctx, fileID); err != nil {
-		t.Fatalf("EnsureDescriptionSearchVectors: %v", err)
+	if err := db.BackfillSearchVectors(ctx); err != nil {
+		t.Fatalf("BackfillSearchVectors: %v", err)
 	}
 
 	var nameRank, descRank float64

@@ -2,9 +2,12 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/lib/pq"
 
 	codeencoding "github.com/codebase/internal/encoding"
 	"github.com/codebase/internal/fswalk"
@@ -98,14 +101,116 @@ func validateArtifactRoot(path string) (bool, error) {
 	return ok, nil
 }
 
+// specConfigKey — ключ кэша разрешения spec-конфигурации:
+// конфигурация уникальна по паре (ds_product_id, root_dir).
+type specConfigKey struct {
+	dsProductID int64
+	rootDir     string
+}
+
+// specConfigPending — локальная копия кэша spec-конфигураций одной
+// файловой транзакции. Miss-ключи разрешаются полным путём
+// (GetOrCreateSpecConfig: advisory-lock + SELECT + INSERT) и
+// публикуются в shared-кэш только после COMMIT файла; used-ключи
+// (взятые из shared-кэша) служат основой инвалидации, если транзакция
+// упала с ошибкой отсутствия конфигурации.
+type specConfigPending struct {
+	misses map[specConfigKey]int64
+	used   map[specConfigKey]struct{}
+}
+
+func newSpecConfigPending() *specConfigPending {
+	return &specConfigPending{
+		misses: make(map[specConfigKey]int64),
+		used:   make(map[specConfigKey]struct{}),
+	}
+}
+
+func (s *indexerSharedState) lookupSpecConfig(key specConfigKey) (int64, bool) {
+	s.specConfigMu.Lock()
+	defer s.specConfigMu.Unlock()
+	id, ok := s.specConfigCache[key]
+	return id, ok
+}
+
+// publishSpecConfigPending фиксирует промахи закрытой транзакции
+// в shared-кэше (вызывается после COMMIT файла).
+func (s *indexerSharedState) publishSpecConfigPending(p *specConfigPending) {
+	if len(p.misses) == 0 {
+		return
+	}
+	s.specConfigMu.Lock()
+	defer s.specConfigMu.Unlock()
+	for key, id := range p.misses {
+		s.specConfigCache[key] = id
+	}
+}
+
+// invalidateSpecConfigPending удаляет из shared-кэша ключи, которыми
+// пользовалась упавшая транзакция: закешированный id недостоверен
+// («spec_config … does not exist»), следующее обращение повторит
+// полное разрешение.
+func (s *indexerSharedState) invalidateSpecConfigPending(p *specConfigPending) {
+	if len(p.used) == 0 {
+		return
+	}
+	s.specConfigMu.Lock()
+	defer s.specConfigMu.Unlock()
+	for key := range p.used {
+		delete(s.specConfigCache, key)
+	}
+}
+
+// isSpecConfigError сообщает, что ошибка транзакции связана с
+// недостоверностью spec-конфигурации: явное «spec_config … does not exist»
+// (UpsertSpecChange/GetOrCreateSpecConfig в store) либо нарушение внешнего
+// ключа spec_* → spec_configs (код 23503, constraint содержит spec_config) —
+// конфигурация удалена внешне в середине прогона, закешированный id протух.
+func isSpecConfigError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "spec_config") && strings.Contains(msg, "does not exist") {
+		return true
+	}
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) && pqErr.Code == "23503" &&
+		strings.Contains(pqErr.Constraint, "spec_config") {
+		return true
+	}
+	return false
+}
+
 // resolveSpecConfigID получает или создаёт spec_config для файла.
+// Порядок разрешения: shared-кэш → pending локальной транзакции →
+// полный путь в БД (только на промахе).
 func (idx *Indexer) resolveSpecConfigID(ctx context.Context, file fswalk.FileInfo, fileID int64) (int64, error) {
 	classified := openspecmd.ClassifyPath(file.RelPath)
 	productName, dsProductID, err := idx.resolveFileProduct(ctx, file)
 	if err != nil {
 		return 0, err
 	}
-	return idx.db.GetOrCreateSpecConfig(ctx, fileID, dsProductID, productName, classified.RootDir)
+	key := specConfigKey{dsProductID: dsProductID, rootDir: classified.RootDir}
+	if id, ok := idx.shared.lookupSpecConfig(key); ok {
+		if idx.specConfigPending != nil {
+			idx.specConfigPending.used[key] = struct{}{}
+		}
+		return id, nil
+	}
+	if idx.specConfigPending != nil {
+		if id, ok := idx.specConfigPending.misses[key]; ok {
+			return id, nil
+		}
+	}
+	id, err := idx.db.GetOrCreateSpecConfig(ctx, fileID, dsProductID, productName, classified.RootDir)
+	if err != nil {
+		return 0, err
+	}
+	if idx.specConfigPending != nil {
+		idx.specConfigPending.misses[key] = id
+	}
+	return id, nil
 }
 
 // parseSpecConfigYAML обрабатывает config.yaml openspec-корня.
@@ -274,11 +379,6 @@ func (idx *Indexer) parseSpecMD(ctx context.Context, file fswalk.FileInfo, fileI
 		return err
 	}
 
-	// Search vectors
-	if err := idx.db.EnsureSpecSearchVectors(ctx, fileID); err != nil {
-		idx.logError(file.Path, "ensure spec search vectors: %v", err)
-	}
-
 	stats.SpecCapabilities++
 	stats.SpecRequirements += len(reqs)
 	stats.SpecScenarios += len(scns)
@@ -379,10 +479,6 @@ func (idx *Indexer) parseUsecaseMD(ctx context.Context, file fswalk.FileInfo, fi
 		stats.SpecCodeMentions += len(mentions)
 	}
 
-	if err := idx.db.EnsureSpecSearchVectors(ctx, fileID); err != nil {
-		idx.logError(file.Path, "ensure spec search vectors: %v", err)
-	}
-
 	stats.SpecUsecases++
 	return nil
 }
@@ -446,10 +542,6 @@ func (idx *Indexer) parseChangeProposal(ctx context.Context, file fswalk.FileInf
 		}}, idx.config.Indexer.BatchSize); err != nil {
 			return err
 		}
-	}
-
-	if err := idx.db.EnsureSpecSearchVectors(ctx, fileID); err != nil {
-		idx.logError(file.Path, "ensure spec search vectors: %v", err)
 	}
 
 	// Сохраняем spec references из proposal.md для change_modifies (постпроцессор)

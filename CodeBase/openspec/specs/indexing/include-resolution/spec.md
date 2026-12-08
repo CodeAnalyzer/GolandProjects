@@ -116,6 +116,61 @@ include-путь оканчивается на `.h` или не имеет ра�
 - **THEN** директива остаётся с `resolved_file_id = NULL`
 - **AND** H-fallback по basename не выполнялся для этой директивы
 
+### Requirement: Пакетная вставка include-директив в файловой транзакции
+
+Система SHALL записывать include-директивы файла одним пакетным
+statement'ом в его файловой транзакции: число INSERT-обращений к
+`include_directives` за прогон MUST определяться числом файлов с
+директивами, а не общим числом директив. Каждая директива SHALL
+сохраняться отдельной строкой — кратность повторов одного include-пути
+сохраняется, включая повторы с одинаковой парой «путь + номер строки»
+(SMF-пайплайн записывает все директивы с номером строки 1): идентификаторы
+возвращенных строк SHALL распределяться по директивам с сохранением
+кратности (один идентификатор на каждую входную директиву), без
+схлопывания одинаковых пар. Идентификаторы вставленных строк SHALL
+возвращаться этим же statement'ом для отложенного пакетного резолва, без
+точечного запроса на директиву. Файл без include-директив SHALL NOT
+порождать обращений к `include_directives`. Откат файловой транзакции
+SHALL отменять все строки пакета файла.
+
+#### Scenario: Файл с несколькими директивами
+
+- **GIVEN** файл с пятью include-директивами на разных строках
+- **WHEN** выполняется файловая транзакция
+- **THEN** все пять директив вставлены одним пакетным обращением
+- **AND** каждая директива зарегистрирована для пакетного резолва с собственным идентификатором
+
+#### Scenario: Повтор одного пути на разных строках
+
+- **GIVEN** файл с двумя директивами на один и тот же include-путь (разные строки)
+- **WHEN** выполняется вставка
+- **THEN** созданы две строки `include_directives` — кратность сохранена
+
+#### Scenario: Повтор пути с одинаковой строкой (SMF)
+
+- **GIVEN** SMF-файл с двумя include-директивами одного пути, записываемыми с одинаковым номером строки
+- **WHEN** выполняется вставка
+- **THEN** созданы две строки `include_directives` — кратность одинаковой пары «путь + строка» сохранена
+- **AND** обе строки зарегистрированы для пакетного резолва с собственными идентификаторами
+
+#### Scenario: Откат файловой транзакции
+
+- **GIVEN** файл с include-директивами, обработка которого завершилась ошибкой и откатом транзакции
+- **WHEN** прогон завершён
+- **THEN** все строки пакета этого файла отсутствуют в `include_directives`
+
+#### Scenario: Файл без директив
+
+- **GIVEN** файл без include-директив
+- **WHEN** выполняется файловая транзакция
+- **THEN** обращений к `include_directives` не выполняется
+
+#### Scenario: Число обращений на прогон
+
+- **GIVEN** прогон из 100 файлов, суммарно содержащих 10 000 include-директив
+- **WHEN** прогон завершён
+- **THEN** число INSERT-обращений к `include_directives` равно 100 — по числу файлов с директивами
+
 ### Requirement: Ограниченное число обращений к БД
 
 Число обращений к `files` на этап резолва MUST определяться числом уникальных
@@ -194,10 +249,10 @@ SHALL NOT переписываться. Повторный `update` без из�
 
 ## Related code
 
-- `internal/indexer/indexer.go` — `pendingIncludeRefs`, `addPendingIncludeRef`/`snapshotPendingIncludeRefs`, `saveIncludeDirective` (INSERT с NULL + RETURNING id)
+- `internal/indexer/indexer.go` — `pendingIncludeRefs`, `addPendingIncludeRef`/`snapshotPendingIncludeRefs`, `saveIncludeDirectives` (батч-INSERT через unnest + RETURNING id, маппинг по ключу путь+строка)
 - `internal/indexer/indexer_postprocess_include.go` — `postProcessIncludeDirectives`, `resolveIncludeFallbacks`, `latestIncludeTargetID`
 - `internal/indexer/runner.go` — вызов первым в `runPostProcessingParallel`
-- `internal/store/db_include_resolution.go` — `NormalizeLookupPath`/`NormalizeLookupBaseName`, `FindLatestFileIDsByLowerPaths`, `FindLatestHFileIDsByLowerBaseNames`, `UpdateIncludeDirectiveResolutions`
+- `internal/store/db_include_resolution.go` — `BatchInsertIncludeDirectives`, `NormalizeLookupPath`/`NormalizeLookupBaseName`, `FindLatestFileIDsByLowerPaths`, `FindLatestHFileIDsByLowerBaseNames`, `UpdateIncludeDirectiveResolutions`
 - `internal/store/db_schema.go` — индексы `idx_files_lower_path`/`idx_files_lower_rel_path` (см. `infrastructure/database-schema`)
 
 ## Notes

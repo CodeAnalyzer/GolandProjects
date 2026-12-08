@@ -82,11 +82,9 @@ func setupDescSearchFixture(t *testing.T) (*store.DB, context.Context) {
 		t.Fatalf("insert relation: %v", err)
 	}
 
-	// Векторы: через штатный per-file ensure
-	for _, fid := range []int64{sqlFile, xmlFile, extraFile} {
-		if err := db.EnsureDescriptionSearchVectors(ctx, fid); err != nil {
-			t.Fatalf("ensure vectors: %v", err)
-		}
+	// Векторы: единый бэкфилл-проход после вставки (walk-phase-roundtrip-cleanup)
+	if err := db.BackfillSearchVectors(ctx); err != nil {
+		t.Fatalf("backfill vectors: %v", err)
 	}
 	return db, ctx
 }
@@ -233,7 +231,7 @@ func TestSearchDescriptions_FallbackWhenContractDescriptionEmpty(t *testing.T) {
 	if _, err := db.Exec(`UPDATE api_contracts SET search_vector = NULL WHERE contract_name = 'API_CCred_BindClassifier'`); err != nil {
 		t.Fatalf("reset contract vector: %v", err)
 	}
-	if err := db.BackfillAPIContractSearchVectors(ctx); err != nil {
+	if err := db.BackfillSearchVectors(ctx); err != nil {
 		t.Fatalf("rebackfill: %v", err)
 	}
 
@@ -405,8 +403,8 @@ func TestSearchDescriptions_QueryCoverageGate(t *testing.T) {
 		VALUES ($1, 'Garbage_Mixed', 1, 2, 'asdkjhasd zzz классификатор')`, fileID); err != nil {
 		t.Fatalf("insert mixed proc: %v", err)
 	}
-	if err := db.EnsureDescriptionSearchVectors(ctx, fileID); err != nil {
-		t.Fatalf("ensure vectors: %v", err)
+	if err := db.BackfillSearchVectors(ctx); err != nil {
+		t.Fatalf("backfill vectors: %v", err)
 	}
 
 	out, err := q.SearchDescriptions(ctx, "asdkjhasd классификатор zzz", nil, 10)

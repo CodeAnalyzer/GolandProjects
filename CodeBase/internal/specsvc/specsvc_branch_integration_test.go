@@ -106,8 +106,8 @@ func seedSpecBranchFixture(t *testing.T, db *store.DB) (devCapID, spCapID int64)
 			t.Fatalf("insert spec change delta: %v", err)
 		}
 		insertRelationDirect(t, db, "spec_change", changeID, "spec_capability", capID, "change_modifies", "explicit")
-		if err := db.EnsureSpecSearchVectors(context.Background(), capFile); err != nil {
-			t.Fatalf("EnsureSpecSearchVectors: %v", err)
+		if err := db.BackfillSearchVectors(context.Background()); err != nil {
+			t.Fatalf("BackfillSearchVectors: %v", err)
 		}
 		return capID
 	}

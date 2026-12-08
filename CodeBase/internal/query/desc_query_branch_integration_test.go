@@ -63,11 +63,9 @@ func seedDescBranchFixture(t *testing.T) (*store.DB, *Query) {
 	newProc(devFile)
 	newProc(spFile)
 
-	// Векторы: штатный per-file ensure (вес A имя / вес B описание)
-	for _, fid := range []int64{devFile, spFile} {
-		if err := db.EnsureDescriptionSearchVectors(context.Background(), fid); err != nil {
-			t.Fatalf("ensure vectors for file %d: %v", fid, err)
-		}
+	// Векторы: единый бэкфилл-проход (вес A имя / вес B описание)
+	if err := db.BackfillSearchVectors(context.Background()); err != nil {
+		t.Fatalf("backfill vectors: %v", err)
 	}
 
 	return db, New(db)
@@ -140,8 +138,8 @@ func TestSearchDescriptionsProfileProductPreference(t *testing.T) {
 		fayFileID, strings.Repeat("договор ", 20)); err != nil {
 		t.Fatalf("insert fa-y proc: %v", err)
 	}
-	if err := db.EnsureDescriptionSearchVectors(ctx, fayFileID); err != nil {
-		t.Fatalf("ensure vectors: %v", err)
+	if err := db.BackfillSearchVectors(ctx); err != nil {
+		t.Fatalf("backfill vectors: %v", err)
 	}
 
 	plain, err := New(db).SearchDescriptions(ctx, "договор", nil, 10)

@@ -280,8 +280,8 @@ func TestWeightedSpecRequirementRankPrefersName(t *testing.T) {
 		VALUES ($1, $2, 'обычное требование', 'арест') RETURNING id`, fileID, capabilityID).Scan(&bodyID); err != nil {
 		t.Fatalf("insert body requirement: %v", err)
 	}
-	if err := db.EnsureSpecSearchVectors(context.Background(), fileID); err != nil {
-		t.Fatalf("EnsureSpecSearchVectors: %v", err)
+	if err := db.BackfillSearchVectors(context.Background()); err != nil {
+		t.Fatalf("BackfillSearchVectors: %v", err)
 	}
 	var nameRank, bodyRank float64
 	if err := db.QueryRow(`

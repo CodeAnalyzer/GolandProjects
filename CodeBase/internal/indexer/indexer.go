@@ -42,6 +42,10 @@ type Indexer struct {
 	config      *config.Config
 	errorLogger *log.Logger
 	shared      *indexerSharedState
+	// specConfigPending — локальная копия кэша spec-конфигураций для
+	// текущей файловой транзакции (заполняется в processFileTx, nil у
+	// корневого Indexer): miss-ключи фиксируются в shared после COMMIT.
+	specConfigPending *specConfigPending
 	// profile — пофайловый профилировщик; nil = профилирование выключено
 	// (замеров нет, накладных расходов ноль). Создаётся в New из
 	// [logging] per_file_profile_enabled, записи добавляет processFileCtx
@@ -71,6 +75,13 @@ type indexerSharedState struct {
 	// поэтому upsert в БД делаем только на промахе кэша.
 	dsProductMu    sync.Mutex
 	dsProductCache map[string]int64
+	// Кэш разрешения spec-конфигураций по (ds_product_id, root_dir):
+	// полный путь (advisory-lock + SELECT + INSERT) выполняется только
+	// на промахе. Фиксация отложенная — локальная pending-копия
+	// транзакции файла публикуется в shared только после её COMMIT
+	// (см. processFileTx, resolveSpecConfigID).
+	specConfigMu    sync.Mutex
+	specConfigCache map[specConfigKey]int64
 	// Префиксная карта git-источников (discovery до обхода файлов):
 	// файлы из каталогов источников привязываются к продукту и линии.
 	sourceRegistry *sourceRegistry
@@ -88,6 +99,7 @@ func newIndexerSharedState() *indexerSharedState {
 		pendingAPIMacroRefs:      make([]*PendingAPIMacroRef, 0),
 		pendingIncludeRefs:       make([]*PendingIncludeRef, 0),
 		dsProductCache:           make(map[string]int64),
+		specConfigCache:          make(map[specConfigKey]int64),
 		sourceRegistry:           newSourceRegistry(),
 	}
 }
@@ -641,9 +653,6 @@ func (idx *Indexer) parseHFile(ctx context.Context, file fswalk.FileInfo, fileID
 					return err
 				}
 				stats.Procedures += len(procBatch)
-				if err := idx.db.EnsureDescriptionSearchVectors(ctx, fileID); err != nil {
-					return fmt.Errorf("failed to ensure description search vectors: %w", err)
-				}
 			}
 
 			if len(tablesBatch) > 0 {
@@ -748,10 +757,8 @@ func (idx *Indexer) parseHFile(ctx context.Context, file fswalk.FileInfo, fileID
 			}
 		}
 	}
-	for _, inc := range result.Includes {
-		if err := idx.saveIncludeDirective(ctx, fileID, path, inc.IncludePath, inc.LineNumber); err != nil {
-			return fmt.Errorf("failed to save include directive %s: %w", inc.IncludePath, err)
-		}
+	if err := idx.saveIncludeDirectives(ctx, fileID, path, includeDirectiveLines(result.Includes)); err != nil {
+		return fmt.Errorf("failed to save include directives: %w", err)
 	}
 
 	return nil
@@ -1176,10 +1183,8 @@ func (idx *Indexer) parseTPRFile(ctx context.Context, file fswalk.FileInfo, file
 	if err := idx.db.BatchInsertSQLColumns(ctx, columnsBatch, idx.config.Indexer.BatchSize); err != nil {
 		return err
 	}
-	for _, inc := range result.Includes {
-		if err := idx.saveIncludeDirective(ctx, fileID, path, inc.IncludePath, inc.LineNumber); err != nil {
-			return fmt.Errorf("failed to save include directive %s: %w", inc.IncludePath, err)
-		}
+	if err := idx.saveIncludeDirectives(ctx, fileID, path, includeDirectiveLines(result.Includes)); err != nil {
+		return fmt.Errorf("failed to save include directives: %w", err)
 	}
 	relations, err := idx.buildQueryFragmentRelations(ctx, fileID, result.Fragments)
 	if err != nil {
@@ -1416,9 +1421,13 @@ func (idx *Indexer) parseSMFFile(ctx context.Context, file fswalk.FileInfo, file
 		}
 	}
 
-	for _, inc := range result.Includes {
-		if err := idx.saveIncludeDirective(ctx, fileID, path, inc, 1); err != nil {
-			return fmt.Errorf("failed to save include directive %s: %w", inc, err)
+	if len(result.Includes) > 0 {
+		smfLines := make([]includeDirectiveLine, len(result.Includes))
+		for i, inc := range result.Includes {
+			smfLines[i] = includeDirectiveLine{IncludePath: inc, LineNumber: 1}
+		}
+		if err := idx.saveIncludeDirectives(ctx, fileID, path, smfLines); err != nil {
+			return fmt.Errorf("failed to save include directives: %w", err)
 		}
 	}
 
@@ -1536,10 +1545,6 @@ func (idx *Indexer) parseXMLFile(ctx context.Context, file fswalk.FileInfo, file
 	}
 	if err := idx.db.BatchInsertAPIContracts(ctx, result.Contracts, idx.config.Indexer.BatchSize); err != nil {
 		return err
-	}
-	// Вектор поиска контрактов по имени + описаниям (после вставки файла)
-	if err := idx.db.EnsureDescriptionSearchVectors(ctx, fileID); err != nil {
-		return fmt.Errorf("failed to ensure description search vectors: %w", err)
 	}
 	contractIDs, err := idx.db.FindAPIContractIDsByFile(ctx, fileID)
 	if err != nil {
@@ -1766,15 +1771,29 @@ func (idx *Indexer) processFileCtx(ctx context.Context, file fswalk.FileInfo, fi
 }
 
 func (idx *Indexer) processFileTx(ctx context.Context, file fswalk.FileInfo, fileID int64, stats *model.ScanStats, prof *store.TxProfile) error {
-	return idx.db.WithBatchTxCtxProfiled(ctx, prof, func(txdb *store.DB) error {
+	// Локальный pending кэша spec-конфигураций: промахи фиксируются
+	// в shared-кэш только после успешного COMMIT файла (откат файла,
+	// создавшего конфигурацию, не должен публиковать её id); при ошибке
+	// отсутствия конфигурации used-ключи инвалидируются.
+	pending := newSpecConfigPending()
+	err := idx.db.WithBatchTxCtxProfiled(ctx, prof, func(txdb *store.DB) error {
 		fileIdx := &Indexer{
-			db:          txdb,
-			config:      idx.config,
-			errorLogger: idx.errorLogger,
-			shared:      idx.shared,
+			db:                txdb,
+			config:            idx.config,
+			errorLogger:       idx.errorLogger,
+			shared:            idx.shared,
+			specConfigPending: pending,
 		}
 		return fileIdx.processFileInTx(ctx, file, fileID, stats)
 	})
+	if err == nil {
+		idx.shared.publishSpecConfigPending(pending)
+		return nil
+	}
+	if isSpecConfigError(err) {
+		idx.shared.invalidateSpecConfigPending(pending)
+	}
+	return err
 }
 
 func (idx *Indexer) processFileInTx(ctx context.Context, file fswalk.FileInfo, fileID int64, stats *model.ScanStats) error {
@@ -1958,23 +1977,70 @@ func extractCanonicalDSProductFromPath(path string) string {
 	return ""
 }
 
-// saveIncludeDirective записывает include-директиву в файловой транзакции с
-// NULL-резолвом и регистрирует ссылку в pendingIncludeRefs. Резолв выполняется
+// includeDirectiveLine — include-директива файла для батч-вставки.
+type includeDirectiveLine struct {
+	IncludePath string
+	LineNumber  int
+}
+
+// includeDirectiveLines конвертирует директивы парсера в строки батча.
+func includeDirectiveLines(includes []model.IncludeRef) []includeDirectiveLine {
+	if len(includes) == 0 {
+		return nil
+	}
+	lines := make([]includeDirectiveLine, len(includes))
+	for i, inc := range includes {
+		lines[i] = includeDirectiveLine{IncludePath: inc.IncludePath, LineNumber: inc.LineNumber}
+	}
+	return lines
+}
+
+// saveIncludeDirectives вставляет все include-директивы файла одним
+// statement (unnest-мультиinsert) в файловой транзакции с NULL-резолвом
+// и регистрирует ссылки в pendingIncludeRefs. Резолв выполняется
 // пакетно в пост-обработке по полному состоянию files (порядконезависимость,
-// change batch-include-resolution): два точечных SELECT-резолва из per-file
-// транзакции удалены. Откат транзакции файла удаляет строку директивы
-// (INSERT в той же транзакции); UPDATE по отсутствующему id в пост-обработке
-// даёт 0 rows — чистка pending при откате не нужна.
-func (idx *Indexer) saveIncludeDirective(ctx context.Context, fileID int64, path string, includePath string, lineNum int) error {
-	var directiveID int64
-	if err := idx.db.QueryRowContext(ctx, `
-		INSERT INTO include_directives (file_id, include_path, resolved_file_id, line_number)
-		VALUES ($1, $2, NULL, $3)
-		RETURNING id
-	`, fileID, includePath, lineNum).Scan(&directiveID); err != nil {
+// change batch-include-resolution). Идентификаторы строк маппятся по ключу
+// (include_path, line_number): порядок RETURNING PostgreSQL не
+// гарантирует, а ключ уникален в пределах файла; одинаковые пары
+// (path, line) образуют multimap — id распределяются по экземплярам,
+// для одинаковых директив они неразличимы. Откат транзакции файла
+// удаляет все вставленные строки; UPDATE по отсутствующему id в
+// пост-обработке даёт 0 rows — чистка pending при откате не нужна.
+// Пустой срез — без обращения к БД.
+func (idx *Indexer) saveIncludeDirectives(ctx context.Context, fileID int64, path string, directives []includeDirectiveLine) error {
+	if len(directives) == 0 {
+		return nil
+	}
+	includePaths := make([]string, len(directives))
+	lineNumbers := make([]int32, len(directives))
+	for i, d := range directives {
+		includePaths[i] = d.IncludePath
+		lineNumbers[i] = int32(d.LineNumber)
+	}
+	inserted, err := idx.db.BatchInsertIncludeDirectives(ctx, fileID, includePaths, lineNumbers)
+	if err != nil {
 		return err
 	}
-	idx.addPendingIncludeRef(directiveID, includePath, idx.buildIncludePathCandidates(path, includePath))
+	type includeKey struct {
+		path string
+		line int32
+	}
+	ids := make(map[includeKey][]int64, len(inserted))
+	for _, row := range inserted {
+		key := includeKey{path: row.IncludePath, line: row.LineNumber}
+		ids[key] = append(ids[key], row.ID)
+	}
+	next := make(map[includeKey]int, len(directives))
+	for _, d := range directives {
+		key := includeKey{path: d.IncludePath, line: int32(d.LineNumber)}
+		queue := ids[key]
+		i := next[key]
+		if i >= len(queue) {
+			return fmt.Errorf("include directive batch: missing id for %q line %d", d.IncludePath, d.LineNumber)
+		}
+		next[key] = i + 1
+		idx.addPendingIncludeRef(queue[i], d.IncludePath, idx.buildIncludePathCandidates(path, d.IncludePath))
+	}
 	return nil
 }
 

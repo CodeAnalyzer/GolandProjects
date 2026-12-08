@@ -12,6 +12,57 @@ import (
 // (несколько тысяч значений ANY-массива на запрос).
 const includeResolveChunkSize = 2000
 
+// InsertedIncludeDirective — результат батч-вставки include-директив:
+// идентификатор строки и её ключ (include_path, line_number). Порядок
+// элементов не гарантирован (PostgreSQL не определяет порядок RETURNING) —
+// вызывающая сторона маппит по ключу.
+type InsertedIncludeDirective struct {
+	ID          int64
+	IncludePath string
+	LineNumber  int32
+}
+
+// BatchInsertIncludeDirectives вставляет все include-директивы файла одним
+// statement'ем (unnest-мульти-insert) и возвращает id вставленных строк с их
+// ключами. Ключ (include_path, line_number) не обязан быть уникальным
+// (SMF-пайплайн пишет все директивы с line=1, дубли путей возможны) — каждой
+// входной директиве соответствует своя строка и свой id. Маршрутизация через
+// boundTx файловой транзакции: откат транзакции удаляет весь пакет.
+// Пустой вход — без обращения к БД.
+func (db *DB) BatchInsertIncludeDirectives(ctx context.Context, fileID int64, includePaths []string, lineNumbers []int32) ([]InsertedIncludeDirective, error) {
+	if len(includePaths) == 0 {
+		return nil, nil
+	}
+	if len(includePaths) != len(lineNumbers) {
+		return nil, fmt.Errorf("BatchInsertIncludeDirectives: includePaths (%d) and lineNumbers (%d) length mismatch", len(includePaths), len(lineNumbers))
+	}
+	rows, err := db.QueryContext(ctx, `
+		INSERT INTO include_directives (file_id, include_path, resolved_file_id, line_number)
+		SELECT $1, u.include_path, NULL, u.line_number
+		FROM unnest($2::text[], $3::int4[]) AS u(include_path, line_number)
+		RETURNING id, include_path, line_number
+	`, fileID, pq.Array(includePaths), pq.Array(lineNumbers))
+	if err != nil {
+		return nil, fmt.Errorf("batch insert include_directives: %w", err)
+	}
+	defer rows.Close()
+	inserted := make([]InsertedIncludeDirective, 0, len(includePaths))
+	for rows.Next() {
+		var ins InsertedIncludeDirective
+		if err := rows.Scan(&ins.ID, &ins.IncludePath, &ins.LineNumber); err != nil {
+			return nil, fmt.Errorf("scan inserted include_directive: %w", err)
+		}
+		inserted = append(inserted, ins)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("batch insert include_directives rows: %w", err)
+	}
+	if len(inserted) != len(includePaths) {
+		return nil, fmt.Errorf("batch insert include_directives: RETURNING %d rows for %d directives", len(inserted), len(includePaths))
+	}
+	return inserted, nil
+}
+
 // IncludeDirectiveResolution — пакетная пара заполнения
 // include_directives.resolved_file_id.
 type IncludeDirectiveResolution struct {

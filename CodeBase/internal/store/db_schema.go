@@ -137,8 +137,8 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 			body_hash TEXT
 		)`,
 		// FTS-описания: header-описание процедуры и полнотекстовый вектор
-		// (имя = вес A, описание = вес B). Вектор вычисляется после вставки
-		// файла (EnsureDescriptionSearchVectors).
+		// (имя = вес A, описание = вес B). Вектор заполняется единым
+		// идемпотентным проходом после фазы обхода (BackfillSearchVectors).
 		`ALTER TABLE sql_procedures ADD COLUMN IF NOT EXISTS description TEXT`,
 		`ALTER TABLE sql_procedures ADD COLUMN IF NOT EXISTS search_vector TSVECTOR`,
 		`CREATE TABLE IF NOT EXISTS sql_tables (

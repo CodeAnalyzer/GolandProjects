@@ -90,13 +90,6 @@ func (idx *Indexer) runInitPipeline(ctx context.Context, rootPath string, parall
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scan run: %w", err)
 	}
-
-	// Идемпотентный бэкфилл FTS-векторов API-контрактов: описания уже в БД,
-	// поиск по ним работает без переиндексации (процедуры получают вектор
-	// per-file при парсинге)
-	if err := idx.db.BackfillAPIContractSearchVectors(ctx); err != nil {
-		return nil, fmt.Errorf("failed to backfill api_contracts search vectors: %w", err)
-	}
 	prepMiscDone := time.Now()
 
 	// Discovery git-источников до обхода файлов: префиксная карта нужна
@@ -142,6 +135,13 @@ errorLoopInit:
 	workersWG.Wait()
 	walkSaveDone := time.Now()
 	if ctx.Err() == nil {
+		// Единый идемпотентный бэкфилл FTS-векторов после фазы обхода
+		// (walk-phase-roundtrip-cleanup): вставки файлов не заполняют
+		// search_vector, строки с NULL получают вектор одним проходом
+		// по каждой таблице до старта пост-обработки.
+		if err := idx.db.BackfillSearchVectors(ctx); err != nil {
+			return nil, fmt.Errorf("failed to backfill search vectors: %w", err)
+		}
 		idx.runPostProcessingParallel(ctx, collector, parallel)
 	}
 	// Очистка устаревших линий (без файлов, до discovery) — после пост-
@@ -150,7 +150,7 @@ errorLoopInit:
 	postProcessDone := time.Now()
 	stats := collector.Snapshot()
 	// Подготовительное окно init: схема (через prepStartedAt из cmd) +
-	// scan run + FTS-backfill + discovery; safety-net/load state в init нет.
+	// scan run + discovery; safety-net/load state в init нет.
 	stats.PrepMiscMs = prepMiscDone.Sub(prepStartedAt).Milliseconds()
 	stats.DiscoveryMs = discoveryDone.Sub(discoveryStart).Milliseconds()
 	stats.WalkSaveMs = walkSaveDone.Sub(walkStart).Milliseconds()
@@ -243,11 +243,6 @@ func (idx *Indexer) UpdateScopedStartedAt(ctx context.Context, identityRoot stri
 	scanRunID, err := idx.db.CreateScanRun(ctx, identityRoot)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scan run: %w", err)
-	}
-
-	// Идемпотентный бэкфилл FTS-векторов API-контрактов (описания уже в БД)
-	if err := idx.db.BackfillAPIContractSearchVectors(ctx); err != nil {
-		return nil, fmt.Errorf("failed to backfill api_contracts search vectors: %w", err)
 	}
 	prepMiscDone := time.Now()
 
@@ -515,6 +510,12 @@ errorLoopUpdate:
 	}
 
 	if ctx.Err() == nil {
+		// Единый идемпотентный бэкфилл FTS-векторов после фазы обхода
+		// (см. runInitPipeline) — после каскадного удаления старых
+		// поколений файлов, чтобы удалённые строки не попадали в проход.
+		if err := idx.db.BackfillSearchVectors(ctx); err != nil {
+			return nil, fmt.Errorf("failed to backfill search vectors: %w", err)
+		}
 		idx.runPostProcessingParallel(ctx, collector, parallel)
 	}
 	// Очистка устаревших линий — после удаления исчезнувших файлов.

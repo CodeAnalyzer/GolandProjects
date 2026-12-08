@@ -168,10 +168,6 @@ func (idx *Indexer) parseSQLLikeFile(ctx context.Context, file fswalk.FileInfo, 
 			return err
 		}
 		stats.Procedures += len(proceduresBatch)
-		// Вектор поиска по имени + header-описанию (после вставки файла)
-		if err := idx.db.EnsureDescriptionSearchVectors(ctx, fileID); err != nil {
-			return fmt.Errorf("failed to ensure description search vectors: %w", err)
-		}
 	}
 
 	// Выполняем batch-вставку таблиц
@@ -415,10 +411,8 @@ func (idx *Indexer) parseSQLLikeFile(ctx context.Context, file fswalk.FileInfo, 
 	}
 
 	// Обрабатываем include директивы (остаются как есть)
-	for _, inc := range result.Includes {
-		if err := idx.saveIncludeDirective(ctx, fileID, path, inc.IncludePath, inc.LineNumber); err != nil {
-			return fmt.Errorf("failed to save include directive %s: %w", inc.IncludePath, err)
-		}
+	if err := idx.saveIncludeDirectives(ctx, fileID, path, includeDirectiveLines(result.Includes)); err != nil {
+		return fmt.Errorf("failed to save include directives: %w", err)
 	}
 
 	// Retcode parsing: prescreen content, then parse and batch insert.
@@ -847,10 +841,8 @@ func (idx *Indexer) parsePASFile(ctx context.Context, file fswalk.FileInfo, file
 
 	// Include-директивы {$I}/{$INCLUDE} записываются до раннего выхода по
 	// юниту: unit-less хосты (.inc) обязаны записать свои директивы.
-	for _, inc := range result.Includes {
-		if err := idx.saveIncludeDirective(ctx, fileID, path, inc.IncludePath, inc.LineNumber); err != nil {
-			return fmt.Errorf("failed to save include directive %q: %w", inc.IncludePath, err)
-		}
+	if err := idx.saveIncludeDirectives(ctx, fileID, path, includeDirectiveLines(result.Includes)); err != nil {
+		return fmt.Errorf("failed to save include directives: %w", err)
 	}
 
 	unit := pasUnitWithNonEmptyName(result.Units)

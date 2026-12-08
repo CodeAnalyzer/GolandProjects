@@ -21,29 +21,25 @@ const (
 	setweight(to_tsvector('russian', coalesce(short_description,'') || ' ' || coalesce(full_description,'')), 'B')`
 )
 
-// EnsureDescriptionSearchVectors заполняет search_vector процедур и API-контрактов
-// файла, вставленных без полнотекстового вектора. Вызывается после batch insert файла.
-func (db *DB) EnsureDescriptionSearchVectors(ctx context.Context, fileID int64) error {
-	stmts := []string{
-		fmt.Sprintf(`UPDATE sql_procedures SET search_vector = %s WHERE file_id = $1 AND search_vector IS NULL`, sqlProcedureSearchVectorExpr),
-		fmt.Sprintf(`UPDATE api_contracts SET search_vector = %s WHERE file_id = $1 AND search_vector IS NULL`, apiContractSearchVectorExpr),
-	}
+// BackfillSearchVectors идемпотентно заполняет search_vector всех сущностей
+// без вектора: sql_procedures, api_contracts и шесть spec-таблиц (включая
+// spec_configs). Вызывается один раз после завершения фазы обхода прогона
+// (change walk-phase-roundtrip-cleanup): файловые транзакции фазы векторы
+// не трогают, вставка оставляет NULL, перевставки (перепарсинг файла) и
+// спек-апсерты обнуляют вектор — предикат search_vector IS NULL покрывает
+// все случаи. Прежнее ограничение «для процедур глобального бэкфилла нет»
+// снято: вектор «застыть» не может — описание меняется только перепарсингом,
+// а перепарсинг — перевставка строки, оставляющая вектор NULL (см. design
+// D2.1 change walk-phase-roundtrip-cleanup).
+func (db *DB) BackfillSearchVectors(ctx context.Context) error {
+	stmts := append([]string{
+		fmt.Sprintf(`UPDATE sql_procedures SET search_vector = %s WHERE search_vector IS NULL`, sqlProcedureSearchVectorExpr),
+		fmt.Sprintf(`UPDATE api_contracts SET search_vector = %s WHERE search_vector IS NULL`, apiContractSearchVectorExpr),
+	}, specSearchVectorUpdateStatements("WHERE search_vector IS NULL")...)
 	for _, stmt := range stmts {
-		if _, err := db.ExecContext(ctx, stmt, fileID); err != nil {
-			return fmt.Errorf("ensure description search_vector: %w", err)
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("backfill search_vector: %w", err)
 		}
-	}
-	return nil
-}
-
-// BackfillAPIContractSearchVectors идемпотентно заполняет search_vector всех
-// API-контрактов без вектора: описания уже в БД, переиндексация не требуется.
-// Для процедур глобального бэкфилла нет сознательно: до перепарсинга файла
-// описание неизвестно, вектор от имени-only «застыл» бы после вставки описания.
-func (db *DB) BackfillAPIContractSearchVectors(ctx context.Context) error {
-	stmt := fmt.Sprintf(`UPDATE api_contracts SET search_vector = %s WHERE search_vector IS NULL`, apiContractSearchVectorExpr)
-	if _, err := db.ExecContext(ctx, stmt); err != nil {
-		return fmt.Errorf("backfill api_contracts search_vector: %w", err)
 	}
 	return nil
 }

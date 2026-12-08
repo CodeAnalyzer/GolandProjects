@@ -368,16 +368,8 @@ func specSearchVectorUpdateStatements(predicate string) []string {
 	}
 }
 
-// EnsureSpecSearchVectors заполняет search_vector (tsvector 'russian') для spec-сущностей
-// файла, вставленных без полнотекстового вектора. Вызывается после batch insert файла.
-func (db *DB) EnsureSpecSearchVectors(ctx context.Context, fileID int64) error {
-	for _, stmt := range specSearchVectorUpdateStatements("WHERE file_id = $1 AND search_vector IS NULL") {
-		if _, err := db.ExecContext(ctx, stmt, fileID); err != nil {
-			return fmt.Errorf("ensure search_vector: %w", err)
-		}
-	}
-	return nil
-}
+// Глобальный бэкфилл векторов спек — BackfillSearchVectors (db_fts.go):
+// per-file EnsureSpecSearchVectors удалён (change walk-phase-roundtrip-cleanup).
 
 // GetOrCreateSpecConfig возвращает id spec_config по продукту и openspec-корню, создавая
 // минимальную запись при отсутствии. Решает проблему порядка индексации:
@@ -431,6 +423,10 @@ func (db *DB) GetOrCreateSpecConfig(ctx context.Context, fileID int64, dsProduct
 }
 
 // UpdateSpecConfig обновляет профиль продукта при обработке config.yaml.
+// search_vector сбрасывается в NULL (выравнивание с UpsertSpecCapability /
+// UpsertSpecChange): глобальный проход бэкфилла пересчитает вектор по
+// изменённому product_name/context_text — иначе вектор оставался бы от
+// старого текста (change walk-phase-roundtrip-cleanup).
 func (db *DB) UpdateSpecConfig(ctx context.Context, configID int64, fileID int64,
 	schemaName, productName, contextText string) error {
 	if _, err := db.ExecContext(ctx, `
@@ -440,7 +436,8 @@ func (db *DB) UpdateSpecConfig(ctx context.Context, configID int64, fileID int64
 	}
 	_, err := db.ExecContext(ctx, `
 		UPDATE spec_configs
-		SET file_id = $2, schema_name = $3, product_name = $4, context_text = $5
+		SET file_id = $2, schema_name = $3, product_name = $4, context_text = $5,
+		    search_vector = NULL
 		WHERE id = $1
 	`, configID, fileID, NullableString(schemaName), sanitizeUTF8String(productName), NullableString(contextText))
 	if err != nil {

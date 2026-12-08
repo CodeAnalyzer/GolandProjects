@@ -614,8 +614,8 @@ func TestExecuteSpecSearchWeightedRequirementName(t *testing.T) {
 	capID := insertSpecConfigAndCapabilityDirect(t, db, fileID, "weighted")
 	nameID := insertRequirementDirect(t, db, fileID, capID, "арест", "обычный текст", 3, 5)
 	bodyID := insertRequirementDirect(t, db, fileID, capID, "обычное требование", "арест в описательном тексте требования", 6, 8)
-	if err := db.EnsureSpecSearchVectors(ctx, fileID); err != nil {
-		t.Fatalf("EnsureSpecSearchVectors: %v", err)
+	if err := db.BackfillSearchVectors(ctx); err != nil {
+		t.Fatalf("BackfillSearchVectors: %v", err)
 	}
 
 	result, err := specsvc.ExecuteSpecSearch(ctx, db, "арест", "", "requirement", "exact", 10)
@@ -645,8 +645,8 @@ func TestExecuteSpecSearchTrgmMentionFindsLongScenario(t *testing.T) {
 	longText := strings.Repeat("длинный описательный текст сценария ", 80)
 	scenarioID := insertScenarioDirect(t, db, fileID, reqID, "Long scenario", longText, longText, longText, 6, 20)
 	insertCodeMentionDirect(t, db, fileID, "spec_scenario", scenarioID, "API_CCred_BindClassifier", 12)
-	if err := db.EnsureSpecSearchVectors(ctx, fileID); err != nil {
-		t.Fatalf("EnsureSpecSearchVectors: %v", err)
+	if err := db.BackfillSearchVectors(ctx); err != nil {
+		t.Fatalf("BackfillSearchVectors: %v", err)
 	}
 
 	for _, query := range []string{"api_ccred_bindclassifier", "API_CCred_BindClassifie"} {
@@ -1135,8 +1135,8 @@ func TestExecuteSpecSearchMissingModelClassification(t *testing.T) {
 	fileID := insertFileDirect(t, db, "specs/semantic-missing/spec.md")
 	capID := insertSpecConfigAndCapabilityDirect(t, db, fileID, "semantic-missing")
 	insertRequirementDirect(t, db, fileID, capID, "арест", "exact body", 2, 4)
-	if err := db.EnsureSpecSearchVectors(ctx, fileID); err != nil {
-		t.Fatalf("EnsureSpecSearchVectors: %v", err)
+	if err := db.BackfillSearchVectors(ctx); err != nil {
+		t.Fatalf("BackfillSearchVectors: %v", err)
 	}
 	configureSemanticModel(t, filepath.Join(t.TempDir(), "missing-model.bin"))
 
@@ -1353,8 +1353,8 @@ func TestSpecSearchExactPushdownEquivalence(t *testing.T) {
 	usecaseID := insertSpecUsecaseDirect(t, db, fileID, cfgID, "usecase-ареста")
 	_ = usecaseID
 
-	if err := db.EnsureSpecSearchVectors(ctx, fileID); err != nil {
-		t.Fatalf("EnsureSpecSearchVectors: %v", err)
+	if err := db.BackfillSearchVectors(ctx); err != nil {
+		t.Fatalf("BackfillSearchVectors: %v", err)
 	}
 
 	queries := []string{"арест", "арест счёта", "счёт", "аналитический"}
@@ -1452,8 +1452,8 @@ func TestExecuteSpecSearchTrgmBodyGating(t *testing.T) {
 		"бетатронавангардвариант", 3, 5)
 	scenarioID := insertScenarioDirect(t, db, fileID, capID, "gate scenario", "given", "when", "then", 6, 9)
 	insertCodeMentionDirect(t, db, fileID, "spec_scenario", scenarioID, "FA_DF_Mass Event Creation", 12)
-	if err := db.EnsureSpecSearchVectors(ctx, fileID); err != nil {
-		t.Fatalf("EnsureSpecSearchVectors: %v", err)
+	if err := db.BackfillSearchVectors(ctx); err != nil {
+		t.Fatalf("BackfillSearchVectors: %v", err)
 	}
 
 	found := func(query string, level string, entityID int64) bool {

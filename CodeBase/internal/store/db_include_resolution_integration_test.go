@@ -364,3 +364,72 @@ func TestUpdateIncludeDirectiveResolutions(t *testing.T) {
 		t.Fatalf("UpdateIncludeDirectiveResolutions(nil): %v", err)
 	}
 }
+
+// TestBatchInsertIncludeDirectives (change walk-phase-roundtrip-cleanup,
+// задача 3.1): мультиinsert через unnest вставляет все директивы файла
+// одним statement; возвращаемые id маппятся по парам
+// (include_path, line_number); одинаковые пары (SMF-кейс) дают отдельные
+// строки с отдельными id; пустой вход — без обращения к БД; рассинхрон
+// длин массивов — ошибка.
+func TestBatchInsertIncludeDirectives(t *testing.T) {
+	db := testutil.Open(t)
+	ctx := context.Background()
+
+	fileID := seedIncludeFile(t, db, "D:/inc/batch.sql", "inc/batch.sql", "sql")
+
+	// Пустой вход — nil без обращения.
+	if rows, err := db.BatchInsertIncludeDirectives(ctx, fileID, nil, nil); err != nil || rows != nil {
+		t.Fatalf("пустой вход: (%v, %v), want (nil, nil)", rows, err)
+	}
+
+	inserted, err := db.BatchInsertIncludeDirectives(ctx, fileID,
+		[]string{"common.h", "other.h", "common.h"},
+		[]int32{1, 2, 1},
+	)
+	if err != nil {
+		t.Fatalf("BatchInsertIncludeDirectives: %v", err)
+	}
+	if len(inserted) != 3 {
+		t.Fatalf("возвращено строк = %d, want 3", len(inserted))
+	}
+
+	// Маппинг id по ключу (include_path, line_number): одинаковые пары —
+	// разные id (multimap), разные пары — по своим строкам.
+	byKey := make(map[string]map[int32][]int64)
+	for _, row := range inserted {
+		if row.ID == 0 {
+			t.Fatal("id = 0, want сгенерированный")
+		}
+		lines, ok := byKey[row.IncludePath]
+		if !ok {
+			lines = make(map[int32][]int64)
+			byKey[row.IncludePath] = lines
+		}
+		lines[row.LineNumber] = append(lines[row.LineNumber], row.ID)
+	}
+	if ids := byKey["common.h"][1]; len(ids) != 2 || ids[0] == ids[1] {
+		t.Errorf("common.h:1 id = %v, want 2 разных id", ids)
+	}
+	if ids := byKey["other.h"][2]; len(ids) != 1 {
+		t.Errorf("other.h:2 id = %v, want 1", ids)
+	}
+
+	// В БД — ровно 3 строки с NULL-резолвом и правильными парами.
+	var count int
+	if err := db.QueryRow(`
+		SELECT count(*) FROM include_directives
+		WHERE file_id = $1 AND resolved_file_id IS NULL
+			AND ((include_path = 'common.h' AND line_number = 1)
+				OR (include_path = 'other.h' AND line_number = 2))`,
+		fileID).Scan(&count); err != nil {
+		t.Fatalf("count directives: %v", err)
+	}
+	if count != 3 {
+		t.Fatalf("строк директив в БД = %d, want 3", count)
+	}
+
+	// Рассинхрон длин массивов — ошибка, без вставки.
+	if _, err := db.BatchInsertIncludeDirectives(ctx, fileID, []string{"a.h"}, []int32{}); err == nil {
+		t.Fatal("рассинхрон длин: err = nil, want ошибка")
+	}
+}

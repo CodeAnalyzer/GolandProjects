@@ -332,6 +332,67 @@ func TestIncludeResolution_UpdateIdempotency(t *testing.T) {
 	}
 }
 
+// TestIncludeResolution_DuplicateDirectiveBatch (задачи 3.1/3.2, C3 ревью):
+// две идентичные директивы (path, line) в одном файле (SMF-подобный случай,
+// где строка не различает повторы) — мультимап раздаёт обеим собственные id,
+// обе регистрируются в pending и обе резолвятся.
+func TestIncludeResolution_DuplicateDirectiveBatch(t *testing.T) {
+	db := testutil.Open(t)
+	idx := &Indexer{
+		db:          db,
+		config:      &config.Config{Indexer: config.IndexerConfig{Parallel: 1, BatchSize: 100}},
+		errorLogger: log.New(io.Discard, "", 0),
+		shared:      newIndexerSharedState(),
+	}
+
+	srcID := seedIncludeFileRow(t, idx, "D:/dup/src.smf", "dup/src.smf", "smf")
+	targetID := seedIncludeFileRow(t, idx, "D:/dup/common.h", "dup/common.h", "h")
+
+	err := idx.saveIncludeDirectives(context.Background(), srcID, "D:/dup/src.smf", []includeDirectiveLine{
+		{IncludePath: "common.h", LineNumber: 1},
+		{IncludePath: "common.h", LineNumber: 1},
+	})
+	if err != nil {
+		t.Fatalf("saveIncludeDirectives: %v", err)
+	}
+
+	var total, distinct int
+	if err := idx.db.QueryRow(`
+		SELECT count(*), count(DISTINCT id) FROM include_directives WHERE file_id = $1
+	`, srcID).Scan(&total, &distinct); err != nil {
+		t.Fatalf("count directives: %v", err)
+	}
+	if total != 2 || distinct != 2 {
+		t.Fatalf("директив = %d (distinct id = %d), want 2 и 2", total, distinct)
+	}
+
+	idx.shared.pendingMu.Lock()
+	refs := append([]*PendingIncludeRef(nil), idx.shared.pendingIncludeRefs...)
+	idx.shared.pendingMu.Unlock()
+	if len(refs) != 2 {
+		t.Fatalf("pending refs = %d, want 2", len(refs))
+	}
+	if refs[0].DirectiveID == refs[1].DirectiveID || refs[0].DirectiveID == 0 || refs[1].DirectiveID == 0 {
+		t.Fatalf("pending refs DirectiveID = %d и %d, want две разные ненулевые", refs[0].DirectiveID, refs[1].DirectiveID)
+	}
+
+	collector := &statsCollector{}
+	idx.postProcessIncludeDirectives(context.Background(), collector)
+	if snapshot := collector.Snapshot(); snapshot.Errors != 0 {
+		t.Fatalf("postProcess errors = %d, want 0", snapshot.Errors)
+	}
+	var resolved int
+	if err := idx.db.QueryRow(`
+		SELECT count(*) FROM include_directives
+		WHERE file_id = $1 AND resolved_file_id = $2
+	`, srcID, targetID).Scan(&resolved); err != nil {
+		t.Fatalf("count resolved: %v", err)
+	}
+	if resolved != 2 {
+		t.Fatalf("резолвнуто %d директив, want 2 (обе на %d)", resolved, targetID)
+	}
+}
+
 func resolvedCount(t *testing.T, idx *Indexer) int {
 	t.Helper()
 	var n int
