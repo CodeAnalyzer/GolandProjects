@@ -57,10 +57,9 @@ type Indexer struct {
 // per-file клонами, работающими в bound-транзакции (см. processFile).
 type indexerSharedState struct {
 	pendingMu sync.Mutex
-	// Для пост-обработки методов и полей с отсутствующими классами
+	// Для пост-обработки методов с отсутствующими классами
 	pendingClasses  []*PendingClass
 	pendingMethods  []*PendingMethod
-	pendingFields   []*PendingField
 	pendingSQLCalls []*PendingSQLCallFile
 	// Фаза 4: накопленные refs для глобального резолва в пост-обработке
 	pendingFragmentRefs      []*PendingFragmentRef
@@ -91,7 +90,6 @@ func newIndexerSharedState() *indexerSharedState {
 	return &indexerSharedState{
 		pendingClasses:           make([]*PendingClass, 0),
 		pendingMethods:           make([]*PendingMethod, 0),
-		pendingFields:            make([]*PendingField, 0),
 		pendingSQLCalls:          make([]*PendingSQLCallFile, 0),
 		pendingFragmentRefs:      make([]*PendingFragmentRef, 0),
 		pendingJSCallRefs:        make([]*PendingJSCallRef, 0),

@@ -23,14 +23,6 @@ type PendingMethod struct {
 	FilePath   string
 }
 
-// PendingField поле, ожидающее привязки к классу
-type PendingField struct {
-	FieldID   int64
-	ClassName string
-	FieldName string
-	FilePath  string
-}
-
 func (idx *Indexer) addPendingMethod(methodID int64, className string, methodName string, filePath string) {
 	idx.shared.pendingMu.Lock()
 	defer idx.shared.pendingMu.Unlock()
@@ -52,39 +44,25 @@ func (idx *Indexer) addPendingClass(classID int64, className string, filePath st
 	})
 }
 
-func (idx *Indexer) addPendingField(fieldID int64, className string, fieldName string, filePath string) {
-	idx.shared.pendingMu.Lock()
-	defer idx.shared.pendingMu.Unlock()
-	idx.shared.pendingFields = append(idx.shared.pendingFields, &PendingField{
-		FieldID:   fieldID,
-		ClassName: className,
-		FieldName: fieldName,
-		FilePath:  filePath,
-	})
-}
-
 func (idx *Indexer) postProcessPASPending(ctx context.Context, collector *statsCollector) {
 	idx.shared.pendingMu.Lock()
 	pendingClasses := append([]*PendingClass(nil), idx.shared.pendingClasses...)
 	pendingMethods := append([]*PendingMethod(nil), idx.shared.pendingMethods...)
-	pendingFields := append([]*PendingField(nil), idx.shared.pendingFields...)
 	idx.shared.pendingClasses = idx.shared.pendingClasses[:0]
 	idx.shared.pendingMethods = idx.shared.pendingMethods[:0]
-	idx.shared.pendingFields = idx.shared.pendingFields[:0]
 	idx.shared.pendingMu.Unlock()
 
-	// Scope ветки источника: классы/методы/поля группируются по (product,
+	// Scope ветки источника: классы/методы группируются по (product,
 	// branch) своего файла; имена классов резолвятся в scope группы.
 	classScopes := idx.loadEntityScopes(ctx, collector, "pas_classes", collectEntityIDs(pendingClasses, func(p *PendingClass) int64 { return p.ClassID }))
 	methodScopes := idx.loadEntityScopes(ctx, collector, "pas_methods", collectEntityIDs(pendingMethods, func(p *PendingMethod) int64 { return p.MethodID }))
-	fieldScopes := idx.loadEntityScopes(ctx, collector, "pas_fields", collectEntityIDs(pendingFields, func(p *PendingField) int64 { return p.FieldID }))
-	if classScopes == nil || methodScopes == nil || fieldScopes == nil {
+	if classScopes == nil || methodScopes == nil {
 		return
 	}
 
 	// Batch-resolve PAS class IDs + DFM form IDs per scope.
 	classIDByScope, dfmFormIDByScope := idx.resolvePASClassTargets(ctx, collector,
-		pendingClasses, classScopes, pendingMethods, methodScopes, pendingFields, fieldScopes)
+		pendingClasses, classScopes, pendingMethods, methodScopes)
 
 	// Process pending classes: link to DFM forms (batch).
 	classDFMPairs := make([]store.PASUpdatePair, 0, len(pendingClasses))
@@ -117,24 +95,6 @@ func (idx *Indexer) postProcessPASPending(ctx context.Context, collector *statsC
 	if len(methodClassPairs) > 0 {
 		if err := idx.db.BatchUpdatePASMethodClass(ctx, methodClassPairs); err != nil {
 			idx.logError("<post-processing>", "Error batch updating class links for PAS methods: %v", err)
-			collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
-		}
-	}
-
-	// Process pending fields: link to classes (batch).
-	fieldClassPairs := make([]store.PASUpdatePair, 0, len(pendingFields))
-	for _, pending := range pendingFields {
-		scope := fieldScopes[pending.FieldID]
-		classID := classIDByScope[scope][strings.ToLower(strings.TrimSpace(pending.ClassName))]
-		if classID == 0 {
-			idx.logError(pending.FilePath, "Warning: class %s not found for PAS field %s during post-processing", pending.ClassName, pending.FieldName)
-			continue
-		}
-		fieldClassPairs = append(fieldClassPairs, store.PASUpdatePair{ID: pending.FieldID, ValueID: classID})
-	}
-	if len(fieldClassPairs) > 0 {
-		if err := idx.db.BatchUpdatePASFieldClass(ctx, fieldClassPairs); err != nil {
-			idx.logError("<post-processing>", "Error batch updating class links for PAS fields: %v", err)
 			collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
 		}
 	}
@@ -201,7 +161,6 @@ func (idx *Indexer) resolvePASClassTargets(
 	ctx context.Context, collector *statsCollector,
 	pendingClasses []*PendingClass, classScopes map[int64]store.LookupScope,
 	pendingMethods []*PendingMethod, methodScopes map[int64]store.LookupScope,
-	pendingFields []*PendingField, fieldScopes map[int64]store.LookupScope,
 ) (map[store.LookupScope]map[string]int64, map[store.LookupScope]map[string]int64) {
 	// Собираем уникальные имена классов по каждой scope-группе.
 	namesByScope := make(map[store.LookupScope]map[string]struct{})
@@ -220,9 +179,6 @@ func (idx *Indexer) resolvePASClassTargets(
 	}
 	for _, p := range pendingMethods {
 		addNames(methodScopes[p.MethodID], p.ClassName)
-	}
-	for _, p := range pendingFields {
-		addNames(fieldScopes[p.FieldID], p.ClassName)
 	}
 
 	classIDByScope := make(map[store.LookupScope]map[string]int64, len(namesByScope))

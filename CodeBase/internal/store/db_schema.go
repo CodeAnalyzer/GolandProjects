@@ -10,7 +10,7 @@ import (
 // КОНТРАКТ: любое изменение DDL-списка InitSchemaCtx (колонки, индексы,
 // ограничения, миграции) требует bump этой версии — иначе fast-path
 // пропустит проход и новое DDL молча не применится на существующих БД.
-const CurrentSchemaVersion = "codebase_schema_v10"
+const CurrentSchemaVersion = "codebase_schema_v11"
 
 const schemaInitLockKey = "codebase/schema-init"
 
@@ -1103,6 +1103,7 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_sql_index_definition_fields_index_id ON sql_index_definition_fields(table_index_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_pas_units_file_id ON pas_units(file_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_pas_classes_file_id ON pas_classes(file_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_pas_classes_unit_id ON pas_classes(unit_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_pas_methods_file_id ON pas_methods(file_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_pas_fields_file_id ON pas_fields(file_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_pas_methods_unit_id ON pas_methods(unit_id)`,

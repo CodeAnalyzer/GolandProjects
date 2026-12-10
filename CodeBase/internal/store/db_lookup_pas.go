@@ -222,42 +222,6 @@ func (db *DB) FindPASMethodIDsByUnit(ctx context.Context, unitID int64) (map[str
 	return result, nil
 }
 
-// FindPASFieldIDsByClassNames возвращает id PAS полей файла по классу/имени/строке.
-func (db *DB) FindPASFieldIDsByUnit(ctx context.Context, unitID int64) (map[string]int64, error) {
-	rows, err := db.QueryContext(ctx, `
-		SELECT pf.id, COALESCE(pc.class_name, ''), pf.field_name, pf.line_number
-		FROM pas_fields pf
-		LEFT JOIN pas_classes pc ON pf.class_id = pc.id
-		LEFT JOIN pas_methods pm ON 1 = 0
-		WHERE pc.unit_id = $1 OR pf.class_id IS NULL
-		ORDER BY pf.id DESC
-	`, unitID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	result := make(map[string]int64)
-	for rows.Next() {
-		var id int64
-		var className string
-		var fieldName string
-		var lineNumber int
-		if err := rows.Scan(&id, &className, &fieldName, &lineNumber); err != nil {
-			return nil, err
-		}
-		key := BuildPASFieldLookupKey(className, fieldName, lineNumber)
-		if _, exists := result[key]; !exists {
-			result[key] = id
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	return result, nil
-}
-
 // UpdatePASClassDFMForm обновляет dfm_form_id у PAS класса.
 func (db *DB) UpdatePASClassDFMForm(ctx context.Context, classID int64, dfmFormID int64) error {
 	_, err := db.ExecContext(ctx, `UPDATE pas_classes SET dfm_form_id = $1 WHERE id = $2`, NullableInt64(dfmFormID), classID)
@@ -323,15 +287,6 @@ func (db *DB) UpdatePASMethodClass(ctx context.Context, methodID int64, classID 
 	return nil
 }
 
-// UpdatePASFieldClass обновляет class_id у PAS поля.
-func (db *DB) UpdatePASFieldClass(ctx context.Context, fieldID int64, classID int64) error {
-	_, err := db.ExecContext(ctx, `UPDATE pas_fields SET class_id = $1 WHERE id = $2`, classID, fieldID)
-	if err != nil {
-		return fmt.Errorf("failed to update pas field class: %w", err)
-	}
-	return nil
-}
-
 // BatchUpdatePASClassDFMForm пакетно обновляет dfm_form_id у PAS классов.
 // pairs — (classID, dfmFormID).
 func (db *DB) BatchUpdatePASClassDFMForm(ctx context.Context, pairs []PASUpdatePair) error {
@@ -388,36 +343,6 @@ func (db *DB) BatchUpdatePASMethodClass(ctx context.Context, pairs []PASUpdatePa
 			WHERE m.id = v.id
 		`, pq.Array(ids), pq.Array(classIDs)); err != nil {
 			return fmt.Errorf("failed to batch update pas method class: %w", err)
-		}
-	}
-	return nil
-}
-
-// BatchUpdatePASFieldClass пакетно обновляет class_id у PAS полей.
-func (db *DB) BatchUpdatePASFieldClass(ctx context.Context, pairs []PASUpdatePair) error {
-	if len(pairs) == 0 {
-		return nil
-	}
-	const chunkSize = 1000
-	for i := 0; i < len(pairs); i += chunkSize {
-		end := i + chunkSize
-		if end > len(pairs) {
-			end = len(pairs)
-		}
-		chunk := pairs[i:end]
-		ids := make([]int64, len(chunk))
-		classIDs := make([]int64, len(chunk))
-		for j, p := range chunk {
-			ids[j] = p.ID
-			classIDs[j] = p.ValueID
-		}
-		if _, err := db.ExecContext(ctx, `
-			UPDATE pas_fields f
-			SET class_id = v.class_id
-			FROM unnest($1::bigint[], $2::bigint[]) AS v(id, class_id)
-			WHERE f.id = v.id
-		`, pq.Array(ids), pq.Array(classIDs)); err != nil {
-			return fmt.Errorf("failed to batch update pas field class: %w", err)
 		}
 	}
 	return nil

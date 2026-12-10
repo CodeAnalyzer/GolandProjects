@@ -992,20 +992,6 @@ func (idx *Indexer) parsePASFile(ctx context.Context, file fswalk.FileInfo, file
 	}
 	stats.PASFields += len(fieldsBatch)
 
-	fieldIDByLookup, err := idx.db.FindPASFieldIDsByUnit(ctx, unitID)
-	if err != nil {
-		return fmt.Errorf("failed to resolve PAS field ids: %w", err)
-	}
-	for _, field := range fieldsBatch {
-		fieldID := fieldIDByLookup[store.BuildPASFieldLookupKey(field.ClassName, field.FieldName, field.LineNumber)]
-		if fieldID == 0 {
-			continue
-		}
-		if field.ClassID == 0 && strings.TrimSpace(field.ClassName) != "" {
-			idx.addPendingField(fieldID, field.ClassName, field.FieldName, path)
-		}
-	}
-
 	for _, table := range result.Tables {
 		table.FileID = fileID
 	}
