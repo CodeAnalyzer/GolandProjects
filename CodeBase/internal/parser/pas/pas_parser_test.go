@@ -537,3 +537,507 @@ end;`
 		t.Fatalf("fields = %#v, want FName: string", fields)
 	}
 }
+
+// TestParseContent_UsesMultilineCommentKeepsClassAndUses (M1): многострочный
+// {комментарий} внутри uses, закрывающийся в строке с ';', не должен терять
+// код до '{' и после '}' — uses-элемент и следующий за uses класс извлекаются.
+func TestParseContent_UsesMultilineCommentKeepsClassAndUses(t *testing.T) {
+	content := `unit UsesCommentRepro;
+
+interface
+
+uses
+  SysUtils,
+{  Mask,
+  Dialogs,}
+  DealExt{,
+  Db,
+  FactoringSqlLib};
+
+type
+  TFoo = class(TObject)
+  private
+    FX: Integer;
+  end;
+
+implementation
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+	if len(result.Classes) != 1 || result.Classes[0].ClassName != "TFoo" {
+		t.Fatalf("classes = %#v, want single TFoo", result.Classes)
+	}
+	if len(result.Fields) != 1 || result.Fields[0].FieldName != "FX" {
+		t.Fatalf("fields = %#v, want single FX", result.Fields)
+	}
+	if len(result.Units) != 1 {
+		t.Fatalf("units = %#v, want single unit", result.Units)
+	}
+	found := false
+	for _, uses := range result.Units[0].InterfaceUses {
+		if uses == "DealExt" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("InterfaceUses = %#v, want DealExt", result.Units[0].InterfaceUses)
+	}
+}
+
+// TestParseContent_OpenCommentPrefixKeepsEndAndFields: код в строке открытия
+// ('end; {comment', 'FValue: Integer; {comment') и в строке закрытия
+// ('comment} FOther: string;') обрабатывается, а не выбрасывается.
+func TestParseContent_OpenCommentPrefixKeepsEndAndFields(t *testing.T) {
+	content := `unit OpenCommentPrefix;
+
+interface
+
+uses SysUtils;
+
+type
+  TFoo = class(TObject)
+  private
+    FValue: Integer; {comment
+    comment} FOther: string;
+  end; {comment
+  comment}
+  TBar = class(TObject)
+  end;
+
+implementation
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+	classes := map[string]bool{}
+	for _, class := range result.Classes {
+		classes[class.ClassName] = true
+	}
+	if !classes["TFoo"] || !classes["TBar"] {
+		t.Fatalf("classes = %#v, want TFoo and TBar", classes)
+	}
+	fields := map[string]bool{}
+	for _, field := range result.Fields {
+		fields[field.FieldName] = true
+	}
+	if !fields["FValue"] || !fields["FOther"] {
+		t.Fatalf("fields = %#v, want FValue and FOther", fields)
+	}
+}
+
+// TestParseContent_ParenCommentPrefixAndTail: симметрия для (*...*)-комментариев.
+func TestParseContent_ParenCommentPrefixAndTail(t *testing.T) {
+	content := `unit ParenComment;
+
+interface
+
+uses SysUtils;
+
+type
+  TFoo = class(TObject)
+  private
+    FA: Integer; (*comment
+    comment*) FB: string;
+  end;
+
+implementation
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+	if len(result.Classes) != 1 || result.Classes[0].ClassName != "TFoo" {
+		t.Fatalf("classes = %#v, want single TFoo", result.Classes)
+	}
+	fields := map[string]bool{}
+	for _, field := range result.Fields {
+		fields[field.FieldName] = true
+	}
+	if !fields["FA"] || !fields["FB"] {
+		t.Fatalf("fields = %#v, want FA and FB", fields)
+	}
+}
+
+// TestParseContent_IncludeDirectiveInCommentTail: директива {$I} в хвосте
+// после '}' извлекается (раньше хвост выбрасывался целиком).
+func TestParseContent_IncludeDirectiveInCommentTail(t *testing.T) {
+	content := `unit IncludeTail;
+
+interface
+
+{comment
+comment} {$I tail.inc}
+
+uses SysUtils;
+
+type
+  TFoo = class(TObject)
+  end;
+
+implementation
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+	if len(result.Includes) != 1 || result.Includes[0].IncludePath != "tail.inc" {
+		t.Fatalf("includes = %#v, want single tail.inc", result.Includes)
+	}
+}
+
+// TestParseContent_SQLAndAssignmentAroundComments: подмена line посреди
+// итерации не теряет и не дублирует SQL-фрагменты и присваивания в строках
+// открытия/закрытия комментария.
+func TestParseContent_SQLAndAssignmentAroundComments(t *testing.T) {
+	content := `unit SqlComment;
+
+interface
+
+uses SysUtils;
+
+type
+  TFoo = class(TObject)
+  public
+    procedure Bar;
+  end;
+
+implementation
+
+procedure TFoo.Bar;
+var
+  Qr: TObject;
+begin
+  Qr.SQL.Text := 'select 1'; {comment
+  comment}
+  x := 1; {comment2
+  comment2}
+  Qr.SQL.Text := 'select 2';
+end;
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+	counts := map[string]int{}
+	for _, fragment := range result.SQLFragments {
+		counts[strings.ToLower(strings.TrimSpace(fragment.QueryText))]++
+	}
+	if counts["select 1"] != 1 || counts["select 2"] != 1 {
+		t.Fatalf("SQL fragments = %#v, want exactly one 'select 1' and one 'select 2'", counts)
+	}
+}
+
+// TestParseContent_CommentTailOpensNextComment: хвост после '}' может
+// открывать новый блочный комментарий; код до нового '{' обрабатывается
+// (здесь ';' закрывает uses), блок корректно закрывается следующей строкой.
+func TestParseContent_CommentTailOpensNextComment(t *testing.T) {
+	content := `unit TailOpensComment;
+
+interface
+
+uses
+  SysUtils{,
+  Dialogs}; {next
+  next}
+
+type
+  TFoo = class(TObject)
+  end;
+
+implementation
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+	if len(result.Classes) != 1 || result.Classes[0].ClassName != "TFoo" {
+		t.Fatalf("classes = %#v, want single TFoo", result.Classes)
+	}
+	if len(result.Units) != 1 || len(result.Units[0].InterfaceUses) != 1 || result.Units[0].InterfaceUses[0] != "SysUtils" {
+		t.Fatalf("InterfaceUses = %#v, want single SysUtils", result.Units)
+	}
+}
+
+// TestParseContent_ClassLineCommentAndLeadingComment (M2/M4): '//'-комментарий
+// после class и ведущий '{...}'-комментарий в строке объявления не мешают
+// извлечению класса.
+func TestParseContent_ClassLineCommentAndLeadingComment(t *testing.T) {
+	t.Run("line comment after class", func(t *testing.T) {
+		content := `unit LineCommentAfterClassRepro;
+
+interface
+
+uses SysUtils;
+
+type
+  TSMReportStream = class//(DsInterfacedObject, IReportStream)
+  end;
+
+implementation
+
+end.`
+
+		parser := NewParser()
+		result, err := parser.ParseContent(content)
+		if err != nil {
+			t.Fatalf("ParseContent returned error: %v", err)
+		}
+		if len(result.Classes) != 1 || result.Classes[0].ClassName != "TSMReportStream" {
+			t.Fatalf("classes = %#v, want single TSMReportStream", result.Classes)
+		}
+		if result.Classes[0].ParentClass != "" {
+			t.Fatalf("parent = %q, want empty", result.Classes[0].ParentClass)
+		}
+	})
+
+	t.Run("leading comment before class", func(t *testing.T) {
+		content := `unit CommentThenClassRepro;
+
+interface
+
+uses SysUtils;
+
+type
+  {  Группа G: значения }  TestDsValueFieldParam = class(TDsValuesTestBase)
+  end;
+
+implementation
+
+end.`
+
+		parser := NewParser()
+		result, err := parser.ParseContent(content)
+		if err != nil {
+			t.Fatalf("ParseContent returned error: %v", err)
+		}
+		if len(result.Classes) != 1 || result.Classes[0].ClassName != "TestDsValueFieldParam" {
+			t.Fatalf("classes = %#v, want single TestDsValueFieldParam", result.Classes)
+		}
+		if result.Classes[0].ParentClass != "TDsValuesTestBase" {
+			t.Fatalf("parent = %q, want TDsValuesTestBase", result.Classes[0].ParentClass)
+		}
+	})
+}
+
+// TestParseContent_ClassModifiers (M3): class abstract/sealed/helper
+// извлекаются, parent берётся из скобок (для helper — базовый helper).
+func TestParseContent_ClassModifiers(t *testing.T) {
+	content := `unit ClassModifiers;
+
+interface
+
+uses SysUtils;
+
+type
+  TFoo = class abstract(TBase);
+  TSealedFoo = class sealed(TOther);
+  TFooHelper = class helper(TBaseHelper) for TFoo;
+  TPlainHelper = class helper for TFoo;
+  TObj = object(TBar);
+  TRec = record;
+
+implementation
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+	parents := map[string]string{}
+	for _, class := range result.Classes {
+		parents[class.ClassName] = class.ParentClass
+	}
+	want := map[string]string{
+		"TFoo":         "TBase",
+		"TSealedFoo":   "TOther",
+		"TFooHelper":   "TBaseHelper",
+		"TPlainHelper": "",
+		"TObj":         "TBar",
+		"TRec":         "",
+	}
+	for name, parent := range want {
+		if got, ok := parents[name]; !ok || got != parent {
+			t.Fatalf("class %s parent = %q (present=%v), want %q", name, got, ok, parent)
+		}
+	}
+	if len(parents) != len(want) {
+		t.Fatalf("classes = %#v, want exactly %d", parents, len(want))
+	}
+}
+
+// TestParseContent_ClassDeclInvariants: 'class of' не является объявлением
+// класса; forward-объявление извлекается; packed record не меняет текущее
+// поведение; модификаторы не matчатся после object/record.
+func TestParseContent_ClassDeclInvariants(t *testing.T) {
+	content := `unit ClassDeclInvariants;
+
+interface
+
+uses SysUtils;
+
+type
+  TClassRef = class of TObject;
+  TForward = class;
+  TPacked = packed record
+    FX: Integer;
+  end;
+  TBadObj = object abstract(TBar);
+
+implementation
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+	classes := map[string]bool{}
+	for _, class := range result.Classes {
+		classes[class.ClassName] = true
+	}
+	if !classes["TForward"] {
+		t.Fatalf("classes = %#v, want forward TForward", classes)
+	}
+	for _, name := range []string{"TClassRef", "TPacked", "TBadObj"} {
+		if classes[name] {
+			t.Fatalf("classes = %#v, must not contain %s", classes, name)
+		}
+	}
+	if len(classes) != 1 {
+		t.Fatalf("classes = %#v, want only TForward", classes)
+	}
+}
+
+// TestParseContent_BraceInsideStringLiteralDoesNotLoseClass: '{' внутри
+// строкового литерала (незакрытого в этой строке) не должен ломать разбор
+// последующего класса. Префикс/хвост с нечётным числом кавычек не
+// обрабатываются, чтобы не залипало состояние константы/присваивания.
+func TestParseContent_BraceInsideStringLiteralDoesNotLoseClass(t *testing.T) {
+	content := `unit MiniTelemetria;
+
+interface
+
+uses
+  Windows, SyncObjs, IntfLib, classes, SysUtils, variants, DSQur, Forms;
+
+const
+  S_TELEMETRIA_JSON_TEMPLATE = '{"Host":"%HOST%","UserLogin": "%LOGIN%",' +
+                               '"FormComponentValues":[%FORMCOMPONENTVALUES%]}';
+type
+  TTelemetriaLoggerType = (tltNone, tltFile, tltMessageQ);
+
+  TTelemetriaEvent = class
+    EventDateTime: TDateTime;
+    function CreateEventJSON: string;
+  end;
+
+  TTelemetriaLogger = class(TInterfacedObject, ITelemetria)
+  end;
+
+implementation
+
+function TTelemetriaEvent.CreateEventJSON: string;
+begin
+  Result := '';
+end;
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+	classes := map[string]bool{}
+	for _, class := range result.Classes {
+		classes[class.ClassName] = true
+	}
+	if !classes["TTelemetriaEvent"] || !classes["TTelemetriaLogger"] {
+		t.Fatalf("classes = %#v, want TTelemetriaEvent and TTelemetriaLogger", classes)
+	}
+}
+
+// TestParseContent_LocalTypeInsideMethodKeepsMethods: локальный record внутри
+// метода регистрируется как класс, но не меняет состояние класса — методы
+// внешнего класса после функции не теряются.
+func TestParseContent_LocalTypeInsideMethodKeepsMethods(t *testing.T) {
+	content := `unit LocalTypeInMethod;
+
+interface
+
+uses SysUtils;
+
+type
+  TDsRegExpr = class(TObject)
+  public
+    function Exec: Boolean;
+  end;
+
+implementation
+
+function RegExprSubExpressions(const ARegExpr: string; ASubExprs: TStrings): Integer;
+  type
+    TStackItemRec = record //###0.945
+      SubExprIdx: Integer;
+    end;
+  var
+    Stack: ^TStackItemRec;
+begin
+  Result := 0;
+end;
+
+function TDsRegExpr.Exec: Boolean;
+begin
+  Result := True;
+end;
+
+end.`
+
+	parser := NewParser()
+	result, err := parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("ParseContent returned error: %v", err)
+	}
+	classes := map[string]bool{}
+	for _, class := range result.Classes {
+		classes[class.ClassName] = true
+	}
+	if !classes["TDsRegExpr"] || !classes["TStackItemRec"] {
+		t.Fatalf("classes = %#v, want TDsRegExpr and TStackItemRec", classes)
+	}
+	foundExec := false
+	for _, method := range result.Methods {
+		if method.ClassName == "TDsRegExpr" && method.MethodName == "Exec" {
+			foundExec = true
+			break
+		}
+	}
+	if !foundExec {
+		t.Fatalf("TDsRegExpr.Exec not parsed after local record type in method")
+	}
+}

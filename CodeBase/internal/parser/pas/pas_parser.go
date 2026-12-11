@@ -22,8 +22,8 @@ var (
 
 	typeSectionRe = regexp.MustCompile(`(?i)^\s*type\s*$`)
 
-	classDeclRe   = regexp.MustCompile(`(?i)^\s*(?:type\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:class|object|record)(?:\s*\(|\s*(?:\{[^}]*\})?\s*(?:;|$))`)
-	classParentRe = regexp.MustCompile(`(?i)^\s*(?:type\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:class|object)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\{[^}]*\})?\s*(?:,|\))`)
+	classDeclRe   = regexp.MustCompile(`(?i)^\s*(?:type\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:class(?:\s+(?:abstract|sealed|helper(?:\s*\([^)]*\))?(?:\s+for\s+[A-Za-z_][A-Za-z0-9_]*)?))?|object|record)(?:\s*\(|\s*(?:\{[^}]*\})?\s*(?:;|$))`)
+	classParentRe = regexp.MustCompile(`(?i)^\s*(?:type\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:class(?:\s+(?:abstract|sealed))?|class\s+helper|object)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\{[^}]*\})?\s*(?:,|\))`)
 
 	methodDeclRe      = regexp.MustCompile(`(?i)^\s*(function|procedure)\s+([A-Za-z_][A-Za-z0-9_\.]*)\s*(?:\(([^)]*)\))?\s*(?::\s*([A-Za-z_][A-Za-z0-9_]*))?\s*;`)
 	functionDeclRe    = regexp.MustCompile(`(?i)^\s*function\s+([A-Za-z_][A-Za-z0-9_\.]*)\s*(?:\(([^)]*)\))?\s*(?::\s*([A-Za-z_][A-Za-z0-9_]*))?\s*;`)
@@ -383,6 +383,18 @@ func insidePasStringLiteral(line string, pos int) bool {
 	}
 	quotes := 0
 	for i := 0; i < pos; i++ {
+		if line[i] == '\'' {
+			quotes++
+		}
+	}
+	return quotes%2 == 1
+}
+
+// unbalancedPasStringLiteral сообщает, что строка содержит нечётное число
+// кавычек — признак незакрытого строкового литерала.
+func unbalancedPasStringLiteral(line string) bool {
+	quotes := 0
+	for i := 0; i < len(line); i++ {
 		if line[i] == '\'' {
 			quotes++
 		}
@@ -1259,16 +1271,32 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		rawTrimmed := strings.TrimSpace(line)
 
 		if inBraceCommentBlock {
-			if p.blockCommentEndRe.MatchString(line) {
+			if idx := strings.IndexByte(line, '}'); idx >= 0 {
 				inBraceCommentBlock = false
+				tail := line[idx+1:]
+				if strings.TrimSpace(tail) == "" || unbalancedPasStringLiteral(tail) {
+					continue
+				}
+				// Код после '}' в строке закрытия комментария не выбрасывается:
+				// хвост обрабатывается основным конвейером строки.
+				line = tail
+				rawTrimmed = strings.TrimSpace(tail)
+			} else {
+				continue
 			}
-			continue
 		}
 		if inParenCommentBlock {
-			if p.parenCommentEndRe.MatchString(line) {
+			if idx := strings.Index(line, "*)"); idx >= 0 {
 				inParenCommentBlock = false
+				tail := line[idx+2:]
+				if strings.TrimSpace(tail) == "" || unbalancedPasStringLiteral(tail) {
+					continue
+				}
+				line = tail
+				rawTrimmed = strings.TrimSpace(tail)
+			} else {
+				continue
 			}
-			continue
 		}
 
 		if p.commentLineRe.MatchString(rawTrimmed) {
@@ -1292,11 +1320,27 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		}
 		if p.blockCommentStartRe.MatchString(line) && !p.blockCommentEndRe.MatchString(line) {
 			inBraceCommentBlock = true
-			continue
+			head := line[:strings.IndexByte(line, '{')]
+			prefix := strings.TrimSpace(head)
+			// Нечётное число кавычек — признак незакрытого строкового литерала
+			// (например, '{' внутри литерала): префикс не обрабатываем, чтобы
+			// не залипало состояние константы/присваивания (как до правки D1).
+			if prefix == "" || unbalancedPasStringLiteral(head) {
+				continue
+			}
+			// Код до '{' в строке открытия комментария не выбрасывается.
+			line = head
+			rawTrimmed = prefix
 		}
 		if p.parenCommentStartRe.MatchString(line) && !p.parenCommentEndRe.MatchString(line) {
 			inParenCommentBlock = true
-			continue
+			head := line[:strings.Index(line, "(*")]
+			prefix := strings.TrimSpace(head)
+			if prefix == "" || unbalancedPasStringLiteral(head) {
+				continue
+			}
+			line = head
+			rawTrimmed = prefix
 		}
 
 		structuralLine := stripInlinePasComments(line)
@@ -1568,12 +1612,21 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		// ========================================
 
 		if !inClass {
-			normalizedTypeLine := normalizeTypeDeclarationLine(line)
+			normalizedTypeLine := normalizeTypeDeclarationLine(structuralLine)
 			normalizedTypeTrimmed := strings.TrimSpace(normalizedTypeLine)
 			// type TClassName = class - классы могут быть в разных секциях
 			if matches := p.classDeclRe.FindStringSubmatch(normalizedTypeLine); matches != nil {
-				flushClass() // Завершаем предыдущий класс
 				className := matches[1]
+				// Локальные типы внутри метода: класс регистрируется, но
+				// состояние класса не меняется, чтобы не ломать поток метода.
+				if inMethod || inMethodBody {
+					result.Classes = append(result.Classes, &model.PASClass{
+						ClassName: className,
+						LineStart: lineNum,
+					})
+					continue
+				}
+				flushClass() // Завершаем предыдущий класс
 				classLineStart = lineNum
 				currentClass = &model.PASClass{
 					ClassName: className,
