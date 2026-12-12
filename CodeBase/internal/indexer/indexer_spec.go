@@ -257,6 +257,13 @@ func (idx *Indexer) parseSpecMD(ctx context.Context, file fswalk.FileInfo, fileI
 			return err
 		}
 	}
+	// Лист — в цепочке контейнеров (D1″): строка-скелет capability фиксируется
+	// короткой транзакцией до записи атрибутов, поэтому файлам-потомкам (их
+	// контейнер `a/b` — лист этого файла) не нужно ждать COMMIT этого файла
+	// на уникальном индексе; атрибуты ниже записывает UpsertSpecCapability.
+	if _, err := idx.db.GetOrCreateSpecCapabilityContainer(ctx, configID, dsProductID, parentID, classified.Slug); err != nil {
+		return err
+	}
 
 	cap := &model.SpecCapability{
 		FileID:         fileID,
