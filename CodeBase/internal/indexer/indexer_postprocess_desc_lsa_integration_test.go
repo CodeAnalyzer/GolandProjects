@@ -115,6 +115,16 @@ func TestPostProcessDescLSA_TrainPublishIdempotent(t *testing.T) {
 	if procEmb != 3 || contractEmb != 2 {
 		t.Fatalf("embeddings proc=%d contract=%d, want 3/2", procEmb, contractEmb)
 	}
+	// Исход решения — в заметке отчёта: модель обучена и опубликована
+	// (change progress-phase-sectioning, дизайн D7).
+	if got := substageTimingOf(t, collector.SubstageTimings(), "desc-lsa").Note; got != "retrained" {
+		t.Fatalf("desc-lsa note after training = %q, want retrained", got)
+	}
+	// Нулевой коллектор — режим init/rebuild: под-стадия desc-lsa закрыта (k=1
+	// из 13 канонических для этого режима).
+	if got := collector.Snapshot(); got.PostDone != 1 || got.PostTotal != 13 {
+		t.Fatalf("desc-lsa done/total = %d/%d, want 1/13", got.PostDone, got.PostTotal)
+	}
 
 	// Идемпотентность: повторный прогон не переобучает (TrainedAt не меняется)
 	time.Sleep(10 * time.Millisecond)
@@ -126,6 +136,10 @@ func TestPostProcessDescLSA_TrainPublishIdempotent(t *testing.T) {
 	}
 	if state2 == nil || !state2.TrainedAt.Equal(state.TrainedAt) {
 		t.Fatalf("повторный прогон переобучил модель: %v vs %v", state2.TrainedAt, state.TrainedAt)
+	}
+	// Идемпотентный пропуск отмечен заметкой, а не шагом обучения.
+	if got := substageTimingOf(t, collector2.SubstageTimings(), "desc-lsa").Note; got != "skipped: corpus unchanged" {
+		t.Fatalf("desc-lsa note after idempotent run = %q, want skipped: corpus unchanged", got)
 	}
 
 	// Spec-модель не затронута

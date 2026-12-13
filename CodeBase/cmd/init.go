@@ -24,27 +24,37 @@ var (
 	noConfirm bool
 )
 
-func printPipelineTimings(stats *model.ScanStats) {
-	fmt.Printf("\nStage timings:\n")
+// formatPipelineTimings формирует текст отчёта «Stage timings» по снимку
+// статистики прогона (change progress-phase-sectioning): подготовительные
+// фазы, walk, пост-обработка с под-стадиями в каноническом порядке,
+// финализация, Total и Unaccounted. Подписи Walk+save files, Save, Parse,
+// Parallel efficiency, Parse+insert не меняются — отчёт сравним с историей
+// прогонов.
+func formatPipelineTimings(stats *model.ScanStats) string {
+	var b strings.Builder
+	b.WriteString("\nStage timings:\n")
 	// Подготовительные фазы до walk (change update-startup-visibility):
 	// суммарно покрывают окно между стартом прогона и первым кадром
 	// счётчиков; печатаются только непустые (init без load state).
 	if stats.PrepMiscMs > 0 {
-		fmt.Printf("  Prep misc:        %d ms (schema check/migrations, scan run, FTS backfill)\n", stats.PrepMiscMs)
+		fmt.Fprintf(&b, "  Prep misc:        %d ms (db connect, schema check/migrations, scan run)\n", stats.PrepMiscMs)
 	}
 	if stats.DiscoveryMs > 0 {
-		fmt.Printf("  Prep discovery:   %d ms (git detection + registry + backfill)\n", stats.DiscoveryMs)
+		fmt.Fprintf(&b, "  Prep discovery:   %d ms (git detection + registry + backfill)\n", stats.DiscoveryMs)
+	}
+	if stats.PrepPathsMs > 0 {
+		fmt.Fprintf(&b, "  Prep rel-path:    %d ms (rel_path backfill; --files: list canonicalize)\n", stats.PrepPathsMs)
 	}
 	if stats.SafetyNetMs > 0 {
-		fmt.Printf("  Prep safety-net:  %d ms\n", stats.SafetyNetMs)
+		fmt.Fprintf(&b, "  Prep safety-net:  %d ms\n", stats.SafetyNetMs)
 	}
 	if stats.StateLoadMs > 0 {
-		fmt.Printf("  Prep load state:  %d ms\n", stats.StateLoadMs)
+		fmt.Fprintf(&b, "  Prep load state:  %d ms\n", stats.StateLoadMs)
 	}
-	fmt.Printf("  Walk+save files: %d ms (wall-clock, только фаза walk)\n", stats.WalkSaveMs)
+	fmt.Fprintf(&b, "  Walk+save files: %d ms (wall-clock, только фаза walk)\n", stats.WalkSaveMs)
 	if stats.SaveMs > 0 || stats.ParseMs > 0 {
-		fmt.Printf("  Save (Σ workers):  %d ms\n", stats.SaveMs)
-		fmt.Printf("  Parse (Σ workers): %d ms\n", stats.ParseMs)
+		fmt.Fprintf(&b, "  Save (Σ workers):  %d ms\n", stats.SaveMs)
+		fmt.Fprintf(&b, "  Parse (Σ workers): %d ms\n", stats.ParseMs)
 		// Знаменатель — полное wall-clock время работы воркеров:
 		// для init ProcessMs=0 (воркеры в окне WalkSaveMs),
 		// для update воркеры продолжают работать в фазе ProcessMs (post-walk).
@@ -54,16 +64,32 @@ func printPipelineTimings(stats *model.ScanStats) {
 		workerWallMs := stats.WalkSaveMs + stats.ProcessMs
 		if workerWallMs > 0 {
 			ratio := float64(stats.SaveMs+stats.ParseMs) / float64(workerWallMs)
-			fmt.Printf("  Parallel efficiency: %.1fx (Σ / wall-clock)\n", ratio)
+			fmt.Fprintf(&b, "  Parallel efficiency: %.1fx (Σ / wall-clock)\n", ratio)
 		}
 	}
 	if stats.ProcessMs > 0 {
-		fmt.Printf("  Parse+insert:    %d ms (wall-clock, post-walk)\n", stats.ProcessMs)
+		fmt.Fprintf(&b, "  Parse+insert:    %d ms (wall-clock, post-walk)\n", stats.ProcessMs)
 	}
-	fmt.Printf("  Post-processing: %d ms\n", stats.PostProcessMs)
-	if stats.CleanupMs > 0 {
-		fmt.Printf("  Cleanup:         %d ms\n", stats.CleanupMs)
+	fmt.Fprintf(&b, "  Post-processing: %d ms\n", stats.PostProcessMs)
+	// Под-стадии печатаются все и в одном порядке — отчёт построчно сравним
+	// между прогонами. Семь резолверов идут параллельно, поэтому сумма строк
+	// с отступом может превышать Post-processing (wall-clock); в балансе
+	// Total/Unaccounted участвует только Post-processing.
+	for _, st := range stats.PostSubstageMs {
+		note := ""
+		if st.Note != "" {
+			note = " (" + st.Note + ")"
+		}
+		fmt.Fprintf(&b, "    %-20s%9d ms%s\n", st.ID+":", st.Ms, note)
 	}
+	fmt.Fprintf(&b, "  Finalizing:       %d ms (scan run, ANALYZE)\n", stats.FinalizingMs)
+	fmt.Fprintf(&b, "  Total:            %d ms\n", stats.TotalMs)
+	fmt.Fprintf(&b, "  Unaccounted:      %d ms\n", stats.UnaccountedMs)
+	return b.String()
+}
+
+func printPipelineTimings(stats *model.ScanStats) {
+	fmt.Print(formatPipelineTimings(stats))
 }
 
 var initCmd = &cobra.Command{

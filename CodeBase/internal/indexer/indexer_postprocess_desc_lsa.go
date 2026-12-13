@@ -16,9 +16,24 @@ import (
 // Корпус независим от спекового (D8 change add-description-search):
 // собственные sidecar-файлы desc_lsa_model.bin / desc_lsa_state.json и
 // собственная машина переобучения; spec-модель не затрагивается.
+//
+// Под-стадия desc-lsa открывается до всех ранних выходов: шаг обучения
+// пишется деталью строки прогресса, исход решения — помощником finish в живую
+// деталь и в заметку отчёта Stage timings (дизайн D7 change
+// progress-phase-sectioning).
 func (idx *Indexer) postProcessDescLSA(ctx context.Context, collector *statsCollector) {
+	defer collector.Substage(substageDescLSA)()
+	step := func(detail string) {
+		collector.SubstageDetail(substageDescLSA, detail)
+	}
+	finish := func(outcome string) {
+		collector.SubstageDetail(substageDescLSA, outcome)
+		collector.SubstageNote(substageDescLSA, outcome)
+	}
+
 	cfg := config.Get()
 	if cfg == nil || !cfg.DescLSA.Enabled() {
+		finish("skipped: disabled")
 		return
 	}
 
@@ -31,15 +46,10 @@ func (idx *Indexer) postProcessDescLSA(ctx context.Context, collector *statsColl
 	modelPath := config.DescLSAModelPath()
 	statePath := config.DescLSAStatePath()
 
-	// Стадия выставляется до загрузки state/модели: загрузка большой модели
-	// может занять больше тика репортера, и пока Stage пуст, в паузе между
-	// spec-lsa и desc-lsa репортер вернёт строку счётчиков и продублирует её.
-	setStage := func(stage string) {
-		collector.Add(func(stats *model.ScanStats) { stats.Stage = stage })
-	}
-	defer setStage("") // сброс стадии для прогресс-репортера при любом выходе
-
-	setStage("desc-lsa: load corpus")
+	// Деталь выставляется до загрузки state/модели: загрузка большой модели
+	// может занять больше тика репортера, и имя под-стадии должно быть видно
+	// в агрегаторе с первого кадра.
+	step("load corpus")
 
 	// Изменённые за прогон сущности корпуса описаний: процедуры + контракты.
 	stats := collector.Snapshot()
@@ -72,14 +82,17 @@ func (idx *Indexer) postProcessDescLSA(ctx context.Context, collector *statsColl
 	rows, err := idx.db.LoadDescriptionsForLSA(ctx)
 	if err != nil {
 		idx.logError("<post-processing>", "desc-lsa: error loading corpus: %v", err)
+		finish("failed: load corpus")
 		return
 	}
 
 	nDocs := len(rows)
 	if nDocs == 0 {
+		finish("skipped: empty corpus")
 		return
 	}
 	if nDocs < cfg.DescLSA.LSAMinCorpus {
+		finish("skipped: small corpus")
 		return
 	}
 
@@ -109,8 +122,10 @@ func (idx *Indexer) postProcessDescLSA(ctx context.Context, collector *statsColl
 
 	switch decision {
 	case lsaDecisionSkipIdempotent:
+		finish("skipped: corpus unchanged")
 		return
 	case lsaDecisionDefer:
+		finish(lsaDeferredNote(newPending, cfg.DescLSA.RetrainThreshold()))
 		state.Pending = newPending
 		state.RetryFingerprint = ""
 		if err := specfts.SaveLSAState(statePath, state); err != nil {
@@ -136,30 +151,34 @@ func (idx *Indexer) postProcessDescLSA(ctx context.Context, collector *statsColl
 	}
 	if err := specfts.SaveLSAState(statePath, retryState); err != nil {
 		idx.logError("<post-processing>", "desc-lsa: retry marker save error: %v", err)
+		finish("failed: save state")
 		return
 	}
 
 	// Построение словаря
-	setStage("desc-lsa: build vocab")
+	step("build vocab")
 	vocab := specfts.BuildVocab(docs, cfg.DescLSA.LSAMinDF, cfg.DescLSA.LSAMaxDF)
 	if len(vocab.Terms) == 0 {
+		finish("skipped: empty vocab")
 		return
 	}
 
 	// TF-IDF матрица
-	setStage(fmt.Sprintf("desc-lsa: tf-idf matrix (%d docs x %d terms)", nDocs, len(vocab.Terms)))
+	step(fmt.Sprintf("tf-idf matrix (%d docs x %d terms)", nDocs, len(vocab.Terms)))
 	tfidf := vocab.TFIDFMatrix(docs)
 
 	// SVD
 	k := cfg.DescLSA.LSAK
-	setStage(fmt.Sprintf("desc-lsa: svd (%d docs x %d terms, k=%d; first run may take a long time)", nDocs, len(vocab.Terms), k))
+	step(fmt.Sprintf("svd (%d docs x %d terms, k=%d; first run may take a long time)", nDocs, len(vocab.Terms), k))
 	u, s, vt, err := specfts.SVD(tfidf, k)
 	if err != nil {
 		idx.logError("<post-processing>", "desc-lsa: SVD error: %v", err)
+		finish("failed: svd")
 		return
 	}
 	if u == nil || s == nil || vt == nil {
 		idx.logError("<post-processing>", "desc-lsa: SVD returned nil")
+		finish("failed: svd")
 		return
 	}
 	actualK := len(s)
@@ -171,7 +190,7 @@ func (idx *Indexer) postProcessDescLSA(ctx context.Context, collector *statsColl
 	finalizeCtx := context.WithoutCancel(ctx)
 
 	// Сохранение модели
-	setStage("desc-lsa: save model + vocab + embeddings")
+	step("save model + vocab + embeddings")
 	generation := fingerprint
 	lsaModel := &specfts.LSAModel{
 		Generation: generation,
@@ -210,15 +229,18 @@ func (idx *Indexer) postProcessDescLSA(ctx context.Context, collector *statsColl
 	tempPath, err := specfts.WriteLSAModelTemp(lsaModel, modelPath)
 	if err != nil {
 		idx.logError("<post-processing>", "desc-lsa: save model temp error: %v", err)
+		finish("failed: save model")
 		return
 	}
 	if err := idx.db.PublishDescLSAGeneration(finalizeCtx, generation, vocabTerms, embeddings); err != nil {
 		_ = os.Remove(tempPath)
 		idx.logError("<post-processing>", "desc-lsa: publish generation error: %v", err)
+		finish("failed: publish")
 		return
 	}
 	if err := specfts.ActivateLSAModel(tempPath, modelPath); err != nil {
 		idx.logError("<post-processing>", "desc-lsa: activate model error: %v", err)
+		finish("failed: activate model")
 		return
 	}
 	// State пишется последним: при ошибке выше state остаётся прежним.
@@ -233,8 +255,10 @@ func (idx *Indexer) postProcessDescLSA(ctx context.Context, collector *statsColl
 		TrainedAt:        time.Now(), // локальное время оператора
 	}); err != nil {
 		idx.logError("<post-processing>", "desc-lsa: state save error: %v", err)
+		finish("failed: save state")
 		return
 	}
+	finish("retrained")
 	if err := idx.db.DeleteDescLSAGenerationsExcept(finalizeCtx, generation, previousGeneration); err != nil {
 		idx.logError("<post-processing>", "desc-lsa: stale generation cleanup error: %v", err)
 	}

@@ -391,6 +391,29 @@ type Symbol struct {
 	OwnerName string
 }
 
+// RunPhase — фаза прогона для прогресс-репортера (change progress-phase-sectioning).
+type RunPhase string
+
+const (
+	// RunPhaseDefault — фаза выводится из Stage: непустая Stage — подготовительная
+	// стадия (preparing), пустая — обход файлов (indexing).
+	RunPhaseDefault RunPhase = ""
+	// RunPhasePostProcessing — пост-обработка после обхода файлов.
+	RunPhasePostProcessing RunPhase = "post-processing"
+	// RunPhaseFinalizing — фиксация итога scan run и обновление статистики планировщика.
+	RunPhaseFinalizing RunPhase = "finalizing"
+)
+
+// SubstageID — имя под-стадии пост-обработки из канонического списка режима прогона.
+type SubstageID string
+
+// SubstageTiming — тайминг под-стадии пост-обработки в финальном отчёте.
+type SubstageTiming struct {
+	ID   SubstageID
+	Ms   int64
+	Note string // исход решения (LSA) либо отметка о невыполнявшейся под-стадии
+}
+
 // ScanStats Статистика сканирования
 type ScanStats struct {
 	FilesScanned     int
@@ -451,8 +474,7 @@ type ScanStats struct {
 	SaveMs        int64 // суммарное время воркеров в saveFile (per-worker Σ)
 	ParseMs       int64 // суммарное время воркеров в processFile (per-worker Σ)
 	ProcessMs     int64 // wall-clock: завершение walk+save → завершение пула (Update only; 0 для Init)
-	PostProcessMs int64 // пост-обработка relations
-	CleanupMs     int64 // удаление устаревших/исчезнувших файлов (только update)
+	PostProcessMs int64 // wall-clock: пост-обработка relations, включая параллельные под-стадии
 
 	// Тайминги подготовительных фаз до walk (change update-startup-visibility):
 	// суммарно атрибутируют «тихое окно» между стартом прогона и первым
@@ -460,10 +482,26 @@ type ScanStats struct {
 	DiscoveryMs int64 // discovery git-источников: детекция + upsert'ы + backfill привязок
 	SafetyNetMs int64 // safety-net дублей поколений файлов (update only)
 	StateLoadMs int64 // загрузка предыдущего состояния файлов (update only)
-	PrepMiscMs  int64 // прочие подготовительные шаги: схема (InitSchema в cmd), scan run, FTS-backfill контрактов
+	PrepMiscMs  int64 // прочие подготовительные шаги: db connect, схема (InitSchema в cmd), scan run
+	PrepPathsMs int64 // нормализация относительных путей: канонизация --files + backfill rel_path (update only)
 
-	// Stage — текущая длинная стадия для прогресс-репортера
-	// (например, "spec-lsa: svd (may take 1-2 min)"). Пусто — стадия не активна.
+	// Тайминги завершения прогона (change progress-phase-sectioning).
+	FinalizingMs  int64 // фаза финализации: фиксация scan run + ANALYZE
+	TotalMs       int64 // длительность прогона: старт (баннер) → завершение финализации
+	UnaccountedMs int64 // TotalMs минус сумма таймингов верхнего уровня
+
+	// Состояние прогресса прогона (change progress-phase-sectioning).
+	Phase              RunPhase         // текущая фаза: post-processing / finalizing; "" — preparing либо indexing по Stage; в возвращённом ScanStats — finalizing
+	PostDone           int              // k: завершённые под-стадии пост-обработки
+	PostTotal          int              // N: число под-стадий пост-обработки в режиме прогона
+	PostRunning        []SubstageID     // активные под-стадии в каноническом порядке; читателям снапшота — только чтение
+	PostDetail         string           // деталь активной под-стадии с собственными шагами (LSA)
+	HashUnchangedFiles int              // файлы, пропущенные по совпавшему хешу содержимого (Update only)
+	PostSubstageMs     []SubstageTiming // тайминги под-стадий в каноническом порядке (только финальный отчёт)
+
+	// Stage — текущая деталь фазы для прогресс-репортера: подготовительная
+	// стадия ("preparing: git detection 1/4"), шаг под-стадии пост-обработки
+	// или шаг финализации ("scan run", "analyze"). Пусто — деталь не активна.
 	Stage string
 }
 

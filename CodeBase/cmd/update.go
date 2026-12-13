@@ -124,6 +124,7 @@ Scope flags: -p <dir> limits the walk to a directory inside root_path
 		fmt.Printf("  Files added:    %d\n", stats.FilesAdded)
 		fmt.Printf("  Files deleted:  %d\n", stats.FilesDeleted)
 		fmt.Printf("  Pre-filtered:   %d\n", stats.PreFilteredFiles)
+		fmt.Printf("  Hash unchanged: %d\n", stats.HashUnchangedFiles)
 		fmt.Printf("  Encoding refined: %d\n", stats.EncodingRefined)
 		fmt.Printf("  XML skipped:    %d\n", stats.XMLSkipped)
 		fmt.Printf("  SQL files:      %d\n", stats.SQLFiles)

@@ -10,6 +10,7 @@
   - SQL: процедуры, таблицы, поля, определения колонок, определения индексов, отдельные SQL statements/query fragments, schema patches (ALTER TABLE ... ADD, M_ADD_FIELD, CREATE INDEX, M_CRT_INDEX)
   - H-файлы: константы, макросы, определения
   - PAS: юниты, классы, методы, поля, SQL-фрагменты, прямые ссылки на DFM forms/components
+  - PAS/INC include-граф: из `.pas`/`.inc` извлекаются директивы `{$I ...}` / `{$INCLUDE ...}` (таблица `include_directives`); резолв выполняется в пост-обработке — кандидаты в том же каталоге, затем в сестринских `Intf/`, `Intf/Required/`, `Intf/Public/`, `Intf/Private/` (приоритет ближайшего предка). `.inc`-файлы индексируются PAS-пайплайном: их сущности попадают в unified `symbols` под псевдо-юнитом `pas_units`; в сводке прогона есть счётчик `INC files`
   - JS: функции, константы, вызовы процедур, SQL-запросы
   - SMF: модели Ф.О. (состояния, действия, счета), встроенный JavaScript; инструменты Ф.О. индексируются в unified `symbols` с `symbol_type = "smf_instrument"`
   - DFM: формы, компоненты, `Caption`, встроенные запросы
@@ -63,6 +64,7 @@
 - **TRC-анализатор** (`codebase trc`): парсинг и анализ файлов SQL Server Profiler — бинарных `.trc`, XML-экспортов `.xml` и Extended Events `.xel`; декодирование событий (RPC:Completed, SQL:BatchCompleted, SP:StmtCompleted и др.), извлечение вызовов процедур и параметров из TextData, агрегация только завершённых вызовов `SP:Completed` (count/min/max/avg/total duration), список событий с раздельными matched/returned counts и limit, дерево вызовов по SPID с восстановлением вложенности через Starting/Completed пары, enrichment из индекса (путь к файлу и строки); сохранение в БД для повторного анализа
 - **DiasoftSystemInfo** (`codebase dsinfo`): парсер CSV-выгрузок DiasoftSystemInfo (детект по содержимому, WIN-1251, имя файла не канонично) — манифест продуктов Digital Q с нормализацией (`product_name`/`branch_key`/`hotfix_name`), клиентские модули (BPL/EXE → пакеты/хотфиксы) и полная таблица объектов БД (объект → модуль/пакет/state, ~62k строк) — основа точного резолва «процедура → пакет»; профили идемпотентны по SHA-256, активный профиль — singleton в БД; команды parse/list/show/delete/use (CLI и MCP)
 - **Кодировки**: детекция по содержимому для single-byte legacy-форматов (SQL, H, TPR, PAS, INC, JS, SMF, DFM, RPT) — CP866/WIN1251/UTF8: валидный/«почти валидный» UTF-8 определяется первым, иначе счёт маркерных диапазонов (включая артефакт-набор mojibake CP1251-кириллицы); карта расширений служит prior (ASCII-файлы и ничья счёта → prior). Детектированная кодировка сохраняется в `files.encoding`, число перекодировок печатается в сводке прогона (`Encoding refined: N`). `.t01` читается в CP866 по карте (генерируемые копии); MD — авто-детекция (UTF-8 приоритет, CP1251 fallback); XML — по declaration/валидности UTF-8; YAML — UTF-8
+- **Видимость прогона `init`/`update`**: прогресс по фазам `preparing` → `indexing` → `post-processing` → `finalizing`, агрегатор под-стадий пост-обработки, отчёт `Stage timings` с `Total`/`Unaccounted`; опциональный per-file профиль индексации (`--profile-out`). Подробности — раздел «Вывод прогона init/update»
 
 ## Требования
 
@@ -75,6 +77,21 @@
 cd CodeBase
 go mod tidy
 go build -o codebase.exe
+```
+
+### Запуск в Docker (опционально)
+
+В репозитории поставляются `Dockerfile`, `docker-compose.yml`, `codebase.docker.toml` и `.dockerignore`:
+
+- `Dockerfile` — multi-stage: сборка в `golang:1.25-alpine` (`CGO_ENABLED=0 GOOS=linux GOARCH=amd64`), runtime `alpine:3.20`; `ENTRYPOINT ["codebase"]`, `codebase.docker.toml` кладётся рядом с бинарником как `/usr/local/bin/codebase.toml`;
+- `docker-compose.yml` — сервис `postgres:16-alpine` (БД `codebase`, пользователь/пароль `postgres`, порт хоста **5436** → 5432, healthcheck `pg_isready`) и сервис `codebase` (`build: .`, стартует после готовности БД); монтирования: `../FA:/data/FA:ro` — исходники, `./docker-logs:/var/log/codebase` — логи;
+- `codebase.docker.toml` — Linux-пути: `root_path = "/data/FA/fa-contracts"`, хост БД — имя сервиса `postgres`, порт 5432;
+- `.dockerignore` — исключает из контекста сборки `*.exe`, логи, трейсы (`.rti`/`.trc`/`.xel`), `*.xml`, `docker-logs/`.
+
+```bash
+docker compose build
+docker compose run --rm codebase --help                              # аргументы добавляются к ENTRYPOINT
+docker compose run --rm codebase init /data/FA/fa-contracts
 ```
 
 ## Настройка
@@ -106,12 +123,15 @@ conn_max_lifetime = "5m"
 parallel = 12
 batch_size = 500
 batch_insert_size = 50000
-progress_interval_ms = 250
+progress_interval_ms = 250   # интервал кадра прогресса (мс)
+default_branch = "develop"   # default-ветка продукта при discovery git-источников
 include_patterns = ["*.sql", "*.h", "*.pas", "*.inc", "*.js", "*.smf", "*.dfm", "*.tpr", "*.rpt", "*.xml", "*.md", "*.yaml", "*.lst"]
 exclude_patterns = ["*/.*", "*~", "*.bak", "*.old"]
 
 [logging]
 command_enabled = true
+per_file_profile_enabled = false  # per-file профиль индексации (default: false — opt-in)
+per_file_profile_out = ""         # путь NDJSON-дампа per-file профиля (пусто = дамп выключен; разовый override — флаг --profile-out)
 
 # Лимиты для query/rti/trc вызовов
 [query]
@@ -142,6 +162,35 @@ query_timeout_sec = 30    # Таймаут для query-инструментов
 review_timeout_sec = 120  # Таймаут для codebase_review_sql; для codebase_review_sql_batch — review_timeout_sec × N (0 = без таймаута)
 warmup_enabled = true     # Фоновый прогрев кэшей при старте MCP (default: true)
 warmup_timeout_sec = 60   # Общий таймаут пачки warm-up проб (0 = без таймаута)
+regexp_cache_max_entries = 2048  # Лимит кэша скомпилированных регэкспов MCP (default: 2048)
+
+# Полнотекстовый слой OpenSpec (LSA). Значения ниже — умолчания кода;
+# в поставляемом codebase.toml пороги амортизации заданы явно (500 и 1500).
+[spec]
+lsa_enabled = true           # LSA-постпроцессинг спек
+lsa_k = 512                  # размерность LSA
+lsa_min_df = 3               # минимальная document frequency термина
+lsa_max_df = 0.3             # максимальная доля документов
+lsa_min_corpus = 100         # минимальный размер корпуса (иначе — skipped: small corpus)
+lsa_retrain_threshold = 100  # порог накопленных изменений для переобучения (0 = при любом изменении fingerprint)
+lsa_model_path = ""          # путь к модели (default: spec_lsa_model.bin рядом с codebase.toml)
+lsa_min_cosine = 0.15        # минимальный cosine semantic-хита (0 = без абсолютного фильтра)
+lsa_relative_cutoff = 0.5    # отсекать хиты < 0.5×maxRank (0 = отключён)
+lsa_min_query_coverage = 0.6 # гейт semantic-слоя: доля распознанных слов запроса (0 = отключён)
+
+# LSA-модель корпуса описаний (header-комментарии процедур + описания API-контрактов).
+# Корпус независим от спекового: своя модель desc_lsa_model.bin рядом с codebase.toml.
+[desc_lsa]
+lsa_enabled = true           # отсутствие секции = включено
+lsa_k = 512
+lsa_min_df = 10              # умолчание для desc-корпуса — 10 (в [spec] — 3)
+lsa_max_df = 0.3
+lsa_min_corpus = 100
+lsa_retrain_threshold = 100
+# lsa_model_path = ""        # default: desc_lsa_model.bin рядом с codebase.toml
+lsa_min_cosine = 0.15
+lsa_relative_cutoff = 0.5
+lsa_min_query_coverage = 0.6
 ```
 
 Все параметры имеют значения по умолчанию и могут быть опущены — старый `codebase.toml` без новых секций работает без изменений.
@@ -177,8 +226,9 @@ codebase init
 
 Опции:
 - `-p, --path` - корневой путь для сканирования
-- `-j, --parallel` - количество параллельных workers (по умолчанию 4)
+- `-j, --parallel` - количество параллельных workers. Приоритет: явный флаг → `indexer.parallel` из конфига → 4
 - `--yes` - пропуск подтверждений
+- `--profile-out <path>` - разовый путь NDJSON-дампа per-file профиля (перекрывает `logging.per_file_profile_out`; требует `logging.per_file_profile_enabled = true`, иначе предупреждение в stderr и файл не создаётся)
 
 ### Обновление индекса
 
@@ -192,7 +242,8 @@ codebase update
 - `--modified` - сканировать только изменённые файлы (по умолчанию true; pre-filter по mtime+size, затем сравнение hash)
 - `-p, --path` - каталог скоупа: инкрементальный прогон только по поддереву каталога (внутри `root_path`; каталог, равный `root_path`, — эквивалент полного прогона)
 - `--files` - путь к списку файлов для пакетной индексации (формат един с `review --files`; подробности ниже)
-- `-j, --parallel` - количество параллельных workers
+- `-j, --parallel` - количество параллельных workers (приоритет как у `init`: флаг → `indexer.parallel` → 4)
+- `--profile-out <path>` - разовый путь NDJSON-дампа per-file профиля (семантика как у `init`)
 
 Скоуп прогона печатается в баннере: `walkScope=full`, `walkScope=dir:<каталог>` или `walkScope=files:<N>`; в `scan_runs` пишется корень конфигурации.
 
@@ -202,7 +253,7 @@ codebase update
 codebase update --modified=false
 ```
 
-`--modified=false` выполняет полную пересборку индекса кодовой базы: TRUNCATE таблиц кодовой базы → штатный init-пайплайн (walk без pre-filter → парсинг → batch insert → постобработка → пересчёт LSA). RTI/TRC-сессии, история `scan_runs` и `schema_migrations` сохраняются; LSA-sidecar файлы удаляются и модель переобучается. Прогресс-строка помечается меткой `rebuild`. Прерванная пересборка возобновляется повторным запуском той же команды (полный рестарт пересборки). Пересборка глобальна, поэтому `--modified=false` несовместим со скоуп-флагами `-p`/`--files` — ошибка валидации до начала прогона.
+`--modified=false` выполняет полную пересборку индекса кодовой базы: TRUNCATE таблиц кодовой базы → штатный init-пайплайн (walk без pre-filter → парсинг → batch insert → постобработка → пересчёт LSA). RTI/TRC-сессии, история `scan_runs` и `schema_migrations` сохраняются; LSA-sidecar файлы удаляются и модель переобучается. Прогресс выводится в общем формате фаз (см. «Вывод прогона init/update»); отличие от инкрементального прогона — строка `Full rebuild: reset N codebase tables` и набор под-стадий пост-обработки как у `init` (без `reconcile` и `stale-files`). Прерванная пересборка возобновляется повторным запуском той же команды (полный рестарт пересборки). Пересборка глобальна, поэтому `--modified=false` несовместим со скоуп-флагами `-p`/`--files` — ошибка валидации до начала прогона.
 
 #### Скоупированное обновление каталога (`-p`)
 
@@ -276,6 +327,78 @@ Safety-net в начале `update` закрывает аварийное окн
 удаляются. Инвариант: после успешного `init`/`update` в `relations` нет рёбер с
 отсутствующим источником или целью. Схема БД не меняется; перенос/переименование
 файла теряет входящие рёбра (сопоставление между путями не выполняется).
+
+### Вывод прогона init/update
+
+Прогресс — живая строка с кадром `|` `/` `-` `\` (интервал `indexer.progress_interval_ms`, по умолчанию 250 мс), только ASCII. Каждая фаза занимает собственную строку: при смене фазы предыдущая фиксируется переводом строки (закрывающим кадром с итоговыми счётчиками), поэтому в перенаправленном выводе остаётся по одной строке на фазу.
+
+- **`preparing`** — `preparing <кадр> <деталь>`: до обхода файлов — `starting`, `git detection N/M`, `source registry upsert`; в `update` дополнительно `safety-net duplicates` и `load state files`.
+- **`indexing`** — `indexing <кадр> scanned=N indexed=N unchanged=N errors=N`: обход, парсинг и запись файлов. `unchanged` — файлы, пропущенные по mtime+size, плюс файлы с совпавшим хешем содержимого.
+- **`post-processing`** — `post-processing <кадр> done k/N | running: <имена[: деталь]> | errors=N`: агрегатор под-стадий пост-обработки.
+- **`finalizing`** — `finalizing <кадр> <деталь>`: `scan run` — запись итогов в `scan_runs`; `analyze` — ANALYZE таблиц.
+
+Пример — `update` без изменений (корпус FA):
+
+```
+preparing / load state files
+indexing | scanned=206559 indexed=0 unchanged=206559 errors=0
+post-processing - done 15/15 | errors=0
+finalizing - analyze
+```
+
+Под-стадии пост-обработки в каноническом порядке: `reconcile`, `stale-files` (обе — только `update`: согласование графа связей и удаление устаревших поколений файлов), `fts-backfill`, `include-directives`, `pas-references`, `sql-calls`, `callback-events`, `retcodes`, `sql-fragments`, `spec-mentions`, `spec-deps`, `spec-profiles`, `spec-lsa`, `desc-lsa`, `cleanup-branches` — итого 15 для `update` и 13 для `init`/полной пересборки. `include-directives` выполняется синхронно, затем семь резолверов (`pas-references` … `spec-deps`) идут конкурентно — в строке бывает несколько имён; после них последовательно идут `spec-profiles`, `spec-lsa`, `desc-lsa`, `cleanup-branches`. Пример с деталью LSA: `post-processing | done 12/15 | running: spec-lsa: svd (may take 1-2 min) | errors=0`. Бюджет строки — 120 символов: при переполнении список `running` сокращается с хвостом `+N`, затем усекается деталь (`...`); сегмент `errors=` присутствует всегда.
+
+Деталь `spec-lsa`/`desc-lsa` — текущий шаг (`load corpus`, `build vocab`, `tf-idf matrix`, `svd (...)`, `save model + vocab + embeddings`); исход попадает в отчёт: `retrained`; `skipped: disabled` / `empty corpus` / `small corpus` / `empty vocab` / `corpus unchanged`; `deferred: pending N% (M/T)` — накоплено меньше порога `lsa_retrain_threshold` изменений; `failed: <шаг>`. Под-стадия, не начатая из-за отмены прогона, — `skipped: not run`.
+
+После строки завершения (`Indexing completed` / `Updating completed`) печатается отчёт `Stage timings` (тот же прогон):
+
+```
+Stage timings:
+  Prep misc:        82 ms (db connect, schema check/migrations, scan run)
+  Prep discovery:   4288 ms (git detection + registry + backfill)
+  Prep rel-path:    160 ms (rel_path backfill; --files: list canonicalize)
+  Prep safety-net:  173 ms
+  Prep load state:  4986 ms
+  Walk+save files: 60584 ms (wall-clock, только фаза walk)
+  Post-processing: 36324 ms
+    reconcile:                  0 ms
+    stale-files:                0 ms
+    fts-backfill:             184 ms
+    include-directives:         1 ms
+    pas-references:          1633 ms
+    sql-calls:                  0 ms
+    callback-events:          309 ms
+    retcodes:                 559 ms
+    sql-fragments:              0 ms
+    spec-mentions:          14751 ms
+    spec-deps:               9249 ms
+    spec-profiles:          15661 ms
+    spec-lsa:                2177 ms (skipped: corpus unchanged)
+    desc-lsa:                3478 ms (skipped: corpus unchanged)
+    cleanup-branches:           0 ms
+  Finalizing:       48647 ms (scan run, ANALYZE)
+  Total:            155246 ms
+  Unaccounted:      2 ms
+```
+
+Строки подготовительных фаз с нулевым временем не печатаются (`Prep rel-path` — только `update`); при индексации файлов добавляются `Save (Σ workers)`, `Parse (Σ workers)`, `Parallel efficiency` (Σ / wall-clock) и `Parse+insert` (wall-clock post-walk, для `update`). Конкурентные под-стадии измеряются независимо, поэтому сумма строк с отступом может превышать `Post-processing`; в балансе времени участвует только само `Post-processing`. `Total` — от баннера прогона до конца финализации; `Unaccounted = Total − (подготовительные фазы + Walk+save + Parse+insert + Post-processing + Finalizing)` — в норме близко к нулю и служит индикатором неучтённого времени.
+
+В `Stats` прогона `update` есть строки `Pre-filtered` (пропуск по mtime+size) и `Hash unchanged` (совпавший хеш содержимого); их сумма равна `unchanged` строки `indexing`.
+
+#### Per-file профиль индексации
+
+Включается ключом `logging.per_file_profile_enabled = true` (по умолчанию выключен — замеров и накладных расходов нет). Для каждого обработанного файла измеряются `parse_ms` и его составляющие `copy_ms`, `query_ms`, `exec_ms`, `commit_ms`; остаток — `cpu_ms`. После `Stage timings` печатается сводка:
+
+```
+Per-file profile (N files, M failed):
+  parse    min/median/max:  x / y / z ms (Σ total)      # далее copy, query, exec, commit, cpu
+  files by language: <язык>=N, ...
+  top 20 by parse_ms:
+    <parse> ms (copy <c> | query <q> | exec <e> | commit <cm> | cpu <cpu>) <путь>
+  legend: cpu = parse − Σ(copy+query+exec+commit); rollback time counts into cpu; entities = inserted rows
+```
+
+При заданном пути дампа (`logging.per_file_profile_out` или разовый флаг `--profile-out <path>` у `init`/`update`) дополнительно пишется NDJSON-файл — по записи на файл с ключами `path`, `language`, `size_bytes`, `parse_ms`, `copy_ms`, `query_ms`, `exec_ms`, `commit_ms`, `cpu_ms`, `failed`, `entities` (число вставленных строк сущностей). Если `--profile-out` задан при выключенном профилировании — предупреждение в stderr, файл не создаётся. Сводка не печатается при выключенном профиле или пустом наборе файлов.
 
 ### Мультиветочная индексация (релизные линии)
 
@@ -656,9 +779,14 @@ MCP-инструмент `codebase_query_desc_search` (`text`, `kind`, `limit`) 
 - `sql_procedures.description` заполняется **только при перепарсинге файлов** —
   полная пересборка (`codebase update --modified=false`) или инкрементальный `update`
   изменённых файлов;
-- desc-LSA-модель (`desc_lsa_model.bin`) обучается при полной пересборке; до её
-  обучения работает exact-слой. Модель настраивается секцией `[desc_lsa]` в
-  `codebase.toml` и не зависит от спековой LSA-модели.
+- desc-LSA-модель (`desc_lsa_model.bin`) обучается, когда корпус описаний достигает
+  `desc_lsa.lsa_min_corpus` (в том числе при полной пересборке — sidecar-файлы модели
+  при ней удаляются), а затем переобучается в инкрементальном `update` по порогу
+  накопленных изменений `desc_lsa.lsa_retrain_threshold`; исход виден в под-стадии
+  `desc-lsa` прогресса (`retrained`, `deferred: pending N% (M/T)`,
+  `skipped: corpus unchanged`). До обучения модели работает exact-слой. Модель
+  настраивается секцией `[desc_lsa]` в `codebase.toml` и не зависит от спековой
+  LSA-модели.
 
 #### Inspect сущности с graph context (контекстом графа)
 
@@ -683,7 +811,7 @@ codebase query spec search --query "арест счёта" --layer both --json
 codebase query spec by-code --name API_DepoAccount_MassInsert
 
 # Граф зависимостей capability
-codebase query spec deps --slug card-limits --direction depends_on --depth 2
+codebase query spec deps --name card-limits --direction depends_on --max-depth 2
 
 # Usecase-слой с involved capabilities
 codebase query spec usecase --name scenario-sms-disable
@@ -696,7 +824,7 @@ codebase query spec coverage --product fa-cards --name card-limits
 codebase query spec coverage --product fa-cards --kind api_contract
 
 # История изменения capability по changes
-codebase query spec history --slug card-limits
+codebase query spec history --name card-limits
 
 # Профиль продукта, статистика сущностей и иерархия capabilities
 codebase query spec config --product fa-cards
@@ -704,6 +832,8 @@ codebase query spec config --product fa-cards --include-hierarchy true --depth 2
 ```
 
 Спеки индексируются из `openspec/` директорий финпродуктов: capabilities, requirements, scenarios, usecases, changes. Usecase-слой поддерживает четыре формата (`scenarios/`, `usecases/`, `business-processes/`, `specs/usecases/`) с извлечением inline-метаданных, шагов (`**Шаг N**.`, табличных, нумерованных), ветвлений WHEN/ELSE, Confluence pageId и ссылок на capabilities. Поиск поддерживает два слоя: лексический и семантический (TF-IDF + LSA). Лексический слой (`--layer exact`) = полнотекстовый tsvector 'russian' + trgm по техименам (`related_code`, точные совпадения и trgm по `spec_code_mentions.mention_name` — работают для запроса любой длины); similarity-trgm по текстам требований/сценариев/usecases выполняется только для коротких запросов (≤ 2 лексических единиц) — для длинных фраз он гарантированно пуст и пропускается. Semantic-слой использует тот же гейт `lsa_min_query_coverage` (по умолчанию `0.6`, `0` отключает): при низком покрытии `semantic=[]`, а `semantic_meta` содержит `reason=query_coverage`, `coverage`, `coverage_threshold` и `oov_terms`. Фильтры: `--product`, `--level` (capability|requirement|scenario|usecase), `--layer` (exact|semantic|both).
+
+Флаги остальных подкоманд: `deps` — `--name` (capability slug), `--direction` (`depends_on` по умолчанию или `depended_by`), `--max-depth` (по умолчанию 2), `--product`; `history` — `--name` или `--change` (один из двух), `--product`; `usecase` — `--name` или `--product`; `coverage` — `--product`, `--name`, `--kind`; `config` — `--product`, `--include-hierarchy` (по умолчанию true), `--depth` (по умолчанию 2).
 
 Опции для всех запросов:
 - `--json` - вывод в формате JSON
@@ -1170,7 +1300,7 @@ codebase review --files list.txt --json
   "items": [
     {
       "rule": "foreignTablesUsing",
-      "severity": 1,
+      "severity": 3,
       "message": "Использование таблицы из другого продукта: OtherProduct.tTable",
       "file": "D:/.../Procedure.sql",
       "line": 42,
@@ -1312,10 +1442,10 @@ profile=<name> tool=<name> args=<аргументы> duration=<d> duration_ms=<m
 
 Ключевые MCP tools:
 
-- `codebase.ping` — проверка живости MCP-сервера
-- `codebase.health` — проверка готовности БД и индекса
-- `codebase.stats` — статистика индекса
-- `codebase.query.*` для всех query-подкоманд CLI (включая spec-запросы); инструменты, выбирающие копию сущности, принимают `dsinfo_id`
+- `codebase_ping` — проверка живости MCP-сервера
+- `codebase_health` — проверка готовности БД и индекса
+- `codebase_stats` — статистика индекса
+- `codebase_query_*` для всех query-подкоманд CLI (включая spec-запросы); инструменты, выбирающие копию сущности, принимают `dsinfo_id`
 - `codebase_review_sql` — статический анализ SQL-файла (review rules); один файл за вызов
 - `codebase_review_sql_batch` — пакетный review по файлу-списку: параметр `files` (путь к списку, формат идентичен CLI `--files`), результат — полный batch-конверт в файле `output_path` (обязательный; UTF-8, pretty, перезапись; родительский каталог обязан существовать); инлайн-ответ малый — только счётчики и агрегаты (`total`, `succeeded`, `failed`, `findings`, `by_rule`, `by_severity`, `output_file`), findings в ответе отсутствуют (читаются из output-файла), пагинация не применяется; ошибки отдельных файлов — данные (`failed`, `success=false` в файле), а не tool-error; tool-error — только операционные сбои (нет/пуст список, не записался output, таймаут, БД); параметры `rules`/`min_severity`/`dsinfo_id` — семантика `codebase_review_sql`; таймаут вызова — `review_timeout_sec × N` (N — файлов списка), для корпусов на тысячи файлов рекомендуется CLI `review --files`
 - `codebase_read_more` — пагинация MCP-ответов
@@ -1478,9 +1608,12 @@ CodeBase/
 │   ├── query_shared.go            # Общие типы/флаги query CLI
 │   ├── query_commands.go          # Query-команды поиска по индексу
 │   ├── query_execution.go         # Выполнение query и форматирование вывода
+│   ├── query_desc.go              # query desc-search: поиск по описаниям процедур и API-контрактов
 │   ├── query_api.go               # API query-команды
 │   ├── query_spec.go              # Спек query-команды: search/by-code/deps/usecase/coverage/history/config
 │   ├── query_spec_exec.go         # Выполнение и форматирование spec query
+│   ├── query_sqlfragment.go       # query sql-fragment: поиск по тексту SQL (потолок кандидатов query.sql_fragment_match_cap)
+│   ├── profile.go                 # Сводка per-file профиля индексации и override --profile-out
 │   ├── review.go                  # Review команда (проверка SQL перед деплоем)
 │   ├── rti.go                     # RTI-анализатор: parse/summary/tree/errors/slow/details/blog/client-tree/timeline/list/delete/prune
 │   ├── trc.go                     # TRC-анализатор: parse/summary/events/procedures/compare-procedures/spids/tree/errors/slow/list/delete/prune
@@ -1489,19 +1622,35 @@ CodeBase/
 │   ├── health.go                  # Команда health
 │   └── mcp.go                     # Команда запуска MCP сервера (с флагом --profile)
 ├── internal/
+│   ├── branchkey/                 # Нормализация имён продуктов и branch_key (общая для манифеста DiasoftSystemInfo и git-веток)
 │   ├── config/                    # Конфигурация
 │   ├── encoding/                  # Кодировки CP866/WIN1251/UTF8, авто-детект MD
+│   ├── errs/                      # Типовые ошибки приложения (ErrConfigNotLoaded, ErrDBConnect, ...)
 │   ├── fswalk/                    # Обход ФС (Walker: walkRoot/relRoot) и пакетный ListSource с канонизацией списка
 │   ├── filelist/                  # Общий ридер списков путей update --files / review --files
-│   ├── indexer/
-│   │   ├── indexer.go             # Базовый тип Indexer и общие file processors
-│   │   ├── runner.go              # Init/Update pipeline (identity-корень + WalkScope), worker pool, progress
-│   │   ├── walk_scope.go          # WalkScope: full / dir / files — скоупы прогона update
-│   │   ├── indexer_sql_pas.go     # Индексация SQL/PAS и SQL-like pipeline для препроцессированных `.t01`
-│   │   ├── indexer_relations.go   # Построение relations и query-fragment helpers
-│   │   ├── indexer_postprocess_pas.go # Постобработка PAS классов/методов/полей
-│   │   ├── indexer_postprocess_spec.go # Спек-постпроцессор: резолв code mentions, depends_on_capability, change_modifies
-│   │   └── indexer_spec.go        # Индексация OpenSpec-артефактов (MD/YAML)
+│   │   ├── indexer.go                         # Indexer, общие file processors, statsCollector и рендер прогресса
+│   │   ├── runner.go                          # Init/Update pipeline: runInitPipeline, UpdateScopedStartedAt, finalizeRun; worker pool
+│   │   ├── walk_scope.go                      # WalkScope: full / dir / files — скоупы прогона update
+│   │   ├── source_git.go                      # gitDetector: ветка и commit каталога-источника
+│   │   ├── source_registry.go                 # Реестр источников: discoverGitSources, привязка файлов к продукту/линии
+│   │   ├── indexer_sql_pas.go                 # Индексация SQL/PAS и SQL-like pipeline для препроцессированных `.t01`
+│   │   ├── indexer_lst.go                     # Индексация .lst (ModuleTableInMemory.lst → memory_tables)
+│   │   ├── indexer_spec.go                    # Индексация OpenSpec-артефактов (MD/YAML)
+│   │   ├── indexer_relations.go               # Построение relations и query-fragment helpers
+│   │   ├── indexer_relations_reconcile.go     # Согласование графа связей при update + safety-net поколений файлов
+│   │   ├── indexer_profile.go                 # Per-file профиль: сбор записей и NDJSON-дамп
+│   │   ├── indexer_postprocess_pas.go         # Постобработка PAS классов/методов
+│   │   ├── indexer_postprocess_sql_calls.go   # Резолв вызовов SQL-процедур (calls_procedure)
+│   │   ├── indexer_postprocess_callbacks.go   # Связи callback-событий
+│   │   ├── indexer_postprocess_fragments.go   # Ссылки query fragments, вызовы JS, подписчики .t01
+│   │   ├── indexer_postprocess_include.go     # Include-директивы: batch-резолв + H-fallback
+│   │   ├── indexer_postprocess_retcode.go     # Замена констант кодов возврата на значения
+│   │   ├── indexer_postprocess_scope.go       # Вспомогательные сборщики сущностей для scoped-резолва
+│   │   ├── indexer_postprocess_spec.go        # Спек-постпроцессор: резолв code mentions
+│   │   ├── indexer_postprocess_spec_deps.go   # depends_on_capability, иерархия capabilities, usecase_involves
+│   │   ├── indexer_postprocess_spec_profile.go # Профили OpenSpec-продуктов
+│   │   ├── indexer_postprocess_spec_lsa.go    # Обучение и публикация spec-LSA
+│   │   └── indexer_postprocess_desc_lsa.go    # Обучение и публикация desc-LSA
 │   ├── model/                     # Модели данных (включая spec-сущности)
 │   ├── parser/
 │   │   ├── sql/                   # SQL-парсер
@@ -1514,7 +1663,9 @@ CodeBase/
 │   │   ├── rpt/                   # RPT-парсер
 │   │   ├── dsxml/                 # DSArchitect XML-парсер
 │   │   ├── apimacro/              # API macro parser для исходных SQL
-│   │   └── openspecmd/            # OpenSpec markdown-парсер: capabilities, requirements, scenarios, usecases, changes, code mentions
+│   │   ├── openspecmd/            # OpenSpec markdown-парсер: capabilities, requirements, scenarios, usecases, changes, code mentions
+│   │   ├── retcode/               # Парсер определений кодов возврата (ReturnCode_Insert, _ADD_RETCODE_, ...)
+│   │   └── lst/                   # Парсер .lst (ModuleTableInMemory.lst → объявления таблиц в памяти)
 │   ├── query/
 │   │   ├── query.go               # Базовые query-типы и прочие read-model сценарии
 │   │   ├── query_sql.go           # SQL/table/procedure query-сценарии
@@ -1522,6 +1673,7 @@ CodeBase/
 │   │   └── api_query.go           # Query API-контрактов и DSArchitect сущностей
 │   ├── querysvc/                  # Внутренний runtime и compose-логика query (CLI + MCP): Execute/ExecuteWith, inspect, нормализация результата procedure (не найдено → пустой результат)
 │   ├── specsvc/                   # Спек-сервис: ExecuteSpecSearch (LSA), ExecuteSpecByCode, ExecuteSpecDeps, ExecuteSpecUsecase, ExecuteSpecCoverage, ExecuteSpecHistory, ExecuteSpecConfig
+│   ├── specfts/                   # Полнотекстовый слой: tokenizer, TF-IDF, LSA (gonum SVD), кеш эмбеддингов, state модели, диагностика semantic-слоя
 │   ├── systemsvc/                 # Внутренний runtime для health/stats (CLI + MCP); stats читает снапшот с привязкой к поколению LSA
 │   ├── review/                    # Review rules engine и SQL checker
 │   │   ├── types.go               # Типы Finding, RuleID, Severity
@@ -1535,6 +1687,7 @@ CodeBase/
 │   │   ├── review_rules_test.go   # Тести правил
 │   │   ├── review_parser_test.go  # Тесты review-парсера
 │   │   └── review_helpers_test.go # Тесты helper-функций
+│   ├── reviewsvc/                 # Сервис review (CLI + MCP): одиночная и пакетная проверка (--files)
 │   ├── rti/                       # RTI-анализатор (поддержка .rti и .hrti)
 │   │   ├── model.go               # RTICall, RTIParam, RTICheckpoint, RTIBLogBlock, RTIBLogTable, RTISummary, RTIClientEvent
 │   │   ├── parser.go              # ParseFile, parseContent (regex state machine, CP866/UTF8) — серверные вызовы, авто-детект HRTI
@@ -1547,6 +1700,7 @@ CodeBase/
 │   │   ├── enrich_client.go       # EnrichClientEvents (enrichment клиентских событий: PAS, DFM, SQL-фрагменты)
 │   │   ├── link.go                # Связывание клиентских событий с серверными вызовами
 │   │   └── store.go               # SaveSession, LoadCalls, LoadClientEvents, ListSessions, ...
+│   ├── rtisvc/                    # Сервис RTI (CLI + MCP): парсинг и сохранение сессий, выбор профиля dsinfo, enrich-вызовы
 │   ├── trc/                       # TRC-анализатор (бинарные .trc, XML .xml и Extended Events .xel файлы SQL Server)
 │   │   ├── model.go               # TraceHeader, TRCEvent, TRCParam, TRCSession, SystemTime, SystemTimeFromLocalParts
 │   │   ├── parser.go              # ParseFile — точка входа: DetectFormat → ParseXML/ParseXEL или ParseHeader+ParseEvents
@@ -1566,6 +1720,7 @@ CodeBase/
 │   │   ├── utf16.go               # UTF-16LE декодирование для .xel
 │   │   ├── parse_to_db.go         # ParseToDB — связка парсинг + сохранение в БД
 │   │   └── store.go               # SaveSession, LoadEvents, ListSessions, DeleteSession, PruneSessions
+│   ├── trcsvc/                    # Сервис TRC (CLI + MCP): парсинг, события, агрегация, дерево вызовов, обогащение с профилем dsinfo
 │   ├── dsinfo/                    # Парсер DiasoftSystemInfo CSV (WIN-1251, сниффинг по содержимому)
 │   │   ├── dsinfo.go              # Profile/Product/Module/Procedure, ParserVersion
 │   │   ├── parser.go              # ParseFile — state machine по секциям, метаданные окружения
@@ -1659,6 +1814,8 @@ CodeBase/
 - `api_contract_return_values` - return values (возвращаемые значения) контрактов
 - `api_contract_contexts` - contexts (контексты) контрактов
 - `api_macro_invocations` - извлечённые API macros (макросы API) из исходных `.sql`
+- `memory_tables` — объявления «таблиц в памяти» из `ModuleTableInMemory.lst` (product_name, module_name, table_name, file_id, line_number); используются query-командами и review
+- `reg_table_name` — регистрации таблиц продукта `__REG_TABLE_NAME__([имя])` из `.sql` и `.h` (в т.ч. `DB/ProductTable.sql`): table_name, file_id, line_number; источник для review-правила `tableExistsInMetadata`
 - `rti_sessions` — сессии парсинга RTI-логов (включая `file_hash`/`parser_version` для reuse и счётчик использования `use_count`)
 - `rti_calls` — вызовы процедур из RTI-лога (Enter/Exit, elapsed_ms, ret_val, nest_level)
 - `rti_params` — параметры вызовов
@@ -1666,8 +1823,8 @@ CodeBase/
 - `rti_blog_blocks` — бизнес-лог блоки (`M_BUSINESSLOG_BLOCK_BEGIN/END`) с Enter/Exit временами и elapsed_ms
 - `rti_blog_tables` — дампы таблиц из бизнес-лога (`M_LOG_TABLE`/`M_LOG_TABLE_LISTID`) с заголовками и строками
 - `rti_client_events` — клиентские события (thick client d5nt): SQL blocks, recordset open, connection, BPL load, errors, memory; с enrichment-ссылкой на серверный вызов (`server_call_id`)
-- `trc_sessions` — сессии парсинга `.trc`/`.xml` файлов (file_path, file_size, total_events, provider/server/version metadata, `file_hash`/`parser_version` для reuse, счётчик использования `use_count`)
-- `trc_events` — декодированные события из `.trc`/`.xml` (event_class, event_name, text_data, procedure, spid, duration_ms, cpu, reads, writes, error, params JSONB, columns JSONB)
+- `trc_sessions` — сессии парсинга `.trc`/`.xml`/`.xel` файлов (file_path, file_size, total_events, provider/server/version metadata, `file_hash`/`parser_version` для reuse, счётчик использования `use_count`)
+- `trc_events` — декодированные события из `.trc`/`.xml`/`.xel` (event_class, event_name, text_data, procedure, spid, duration_ms, cpu, reads, writes, error, params JSONB, columns JSONB)
 - `dsinfo` — профили DiasoftSystemInfo: метаданные окружения (`db_server`/`db_name`/`client_alias`), `file_hash`+`parser_version` (partial unique — идемпотентность parse, без счётчика использования), счётчики продуктов/модулей/процедур
 - `dsinfo_products` — манифест «Продукты Digital Q»: raw_name, packet_ref, нормализованные product_name/branch_key/hotfix_name
 - `dsinfo_modules` — клиентские модули (BPL/EXE): версии продукта, packet_name, hotfix_name
@@ -1691,6 +1848,8 @@ CodeBase/
 - `spec_code_mentions` — staging-таблица упоминаний кода в текстах спек (kind, target_name, source_entity)
 - `spec_vocab` — словарь терминов для LSA (term, doc_freq)
 - `spec_embeddings` — LSA-эмбеддинги спек (embed_level, vector)
+- `desc_vocab` — словарь терминов desc-LSA (generation, term, doc_freq, idf)
+- `desc_embeddings` — LSA-эмбеддинги описаний процедур и API-контрактов (entity_type, entity_id, embed_text, embedding, embed_method, embed_dim) по поколениям
 
 ## Актуальные детали индексации
 
@@ -1731,7 +1890,7 @@ CodeBase/
 ### OpenSpec-артефакты
 
 - Поддерживается индексация markdown- и YAML-файлов из `openspec/` директорий финпродуктов.
-- Парсер `openspecmd` извлекает: capabilities (из `spec.md`), requirements (`### Requirement:`), scenarios (`#### Scenario:`), usecases (3 формата: `scenarios/`, `usecases/`, `business-processes/`), changes (активные + `archive/`), delta-секций (`## ADDED/MODIFIED/REMOVED Requirements`).
+- Парсер `openspecmd` извлекает: capabilities (из `spec.md`), requirements (`### Requirement:`), scenarios (`#### Scenario:`), usecases (4 формата: `scenarios/`, `usecases/`, `business-processes/`, `specs/usecases/`), changes (активные + `archive/`), delta-секций (`## ADDED/MODIFIED/REMOVED Requirements`).
 - Упоминания кода извлекаются из Related code, inline-текстов требований/сценариев и delta-текстов; разрешаются в пост-обработке в relations `references_code` с приоритетом: не-генерируемый источник → тот же продукт, что и спека → стабильный tie-break (`id DESC`) — генерируемые копии (`UPLOAD`/`.t01`) не перехватывают покрытие канонических файлов.
 - Строятся relations: `depends_on_capability` (5 маркеров: markdown-ссылки, «Связан с доменами», inline-упоминания, cci:-хвост, sibling-резолв), `change_modifies` (из delta и proposal-извлечений).
 - Dual-write: spec-сущности дублируются в `symbols` для unified `query symbol`.
@@ -1767,16 +1926,18 @@ CodeBase/
 - Вызовы MCP-инструментов пишутся в тот же дневной файл `codebase_YYYYMMDD.log` с полем `profile=<name>`.
 - Формат записи и маскирование приватных аргументов `text`/`sql` описаны в разделе «MCP режим».
 
-## Integration-тесты store / indexer
+## Integration-тесты
 
 Обычный `go test` **не** подключается к PostgreSQL.
 
-Integration-тесты (`-tags=integration`) создают отдельную БД `codebase_test_<pid>_<nano>` на том же сервере, что и `[database]` в `codebase.toml` (host/port/user/password), но **не** используют имя `codebase`. После теста БД удаляется.
+Integration-тесты (тег `integration`) есть в пакетах `cmd` и `internal/{dsinfosvc,indexer,mcp,query,querysvc,review,reviewsvc,rti,rtisvc,specsvc,store,trc,trcsvc}`. Каждый создаёт отдельную БД `codebase_test_<pid>_<nano>` на том же сервере, что и `[database]` в `codebase.toml` (host/port/user/password), но **не** использует имя `codebase`. После теста БД удаляется.
 
 ```powershell
-go test ./internal/store/... ./internal/indexer/... ./internal/rti/... ./internal/trc/... -count=1
-go test ./internal/store/... ./internal/indexer/... ./internal/rti/... ./internal/trc/... -tags=integration -count=1
+go test ./cmd/... ./internal/... -count=1
+go test ./cmd/... ./internal/... -tags=integration -count=1
 ```
+
+Полная integration-suite индексатора перезаписывает tracked sidecar-файлы LSA в каталоге пакета (`internal/indexer/desc_lsa_state.json`, `desc_lsa_model.bin`) — после прогона восстанавливайте их `git checkout -- <файлы>`.
 
 Опционально задать DSN к системной БД `postgres` (не к `codebase`):
 
@@ -1838,7 +1999,7 @@ $env:CODEBASE_TEST_DSN = "postgres://postgres:123456@localhost:5435/postgres?ssl
 - [x] Скоупированный резолв типов колонок в review-правиле `datatype`: определение из того же файла → из того же продукта → глобальное (fix ложных срабатываний на кросс-продуктовых дубликатах DDL)
 - [x] Маркировка генерируемых копий `files.is_generated` (UPLOAD/`.t01`) + приоритетный резолв упоминаний спек (не-копия → свой продукт → tie-break): канонические файлы не теряют покрытие
 - [x] Фикс загрязнения `sql_tables`: SET-колонки многострочного UPDATE, хинт-макросы `M_*` и плейсхолдеры `##NAME##` не индексируются как таблицы; колонки `SET` извлекаются в `sql_columns`
-- [x] Полная пересборка `update --modified=false`: TRUNCATE таблиц кодовой базы + init-пайплайн (RTI/TRC-сессии и история `scan_runs` сохраняются, метка прогресса `rebuild`)
+- [x] Полная пересборка `update --modified=false`: TRUNCATE таблиц кодовой базы + init-пайплайн (RTI/TRC-сессии и история `scan_runs` сохраняются; прогресс — в общем формате фаз)
 - [x] Полнотекстовый и семантический поиск по описаниям процедур и API-контрактов (`query desc-search` / MCP `codebase_query_desc_search`, desc-LSA-модель с ротацией поколений)
 - [x] Прямая привязка PAS-сущностей к файлу (`pas_units`/`pas_classes`/`pas_methods`/`pas_fields`.`file_id`)
 - [x] Детекция кодировки по содержимому для single-byte legacy-форматов (карта расширений → prior, `Encoding refined` в сводке) — устраняет mojibake CP1251-файлов и корректно читает UTF-8 исходники
@@ -1847,9 +2008,13 @@ $env:CODEBASE_TEST_DSN = "postgres://postgres:123456@localhost:5435/postgres?ssl
 - [x] Алиасы kind-типов API-контрактов в `query relations`: `service`/`event`/`callback_event`/`used_service` нормализуются в `api_contract` (валидация + name-резолв + type-only SQL, `NormalizeRelationEntityType` в `internal/model`); name-фильтр покрывает все 17 entity-типов словаря (добавлены `dfm_form`, `spec_capability`, `spec_change`, `spec_requirement`, `spec_scenario`, `spec_usecase`); обновлено описание MCP-инструмента и справка флагов
 - [x] Fallback `query symbol --type report_form` по `form_name`/`form_class` (LEFT JOIN `report_forms`, активен только при явном типе, точный поиск регистронезависим) и расширение `query report-form` полем `form_class` — устранена асимметрия unified-индекса (TC-142)
 - [x] Счётчик использования RTI/TRC-сессий `use_count` (refcount): каждый успешный parse — +1 (fresh — вместе с хешем, reuse — атомарный acquire, победитель конфликта — +1), `delete` без `--hard` при `use_count > 1` декрементирует (сессия остаётся переиспользуемой), при `<= 1` удаляет окончательно; `delete --hard`/`hard=true` — всегда окончательно; `prune` игнорирует счётчик; `use_count` в ответах parse/list/delete
-- [x] Профили DiasoftSystemInfo (`dsinfo`): парсер по содержимому (WIN-1251, секции «Продукты Digital Q»/«Модули»/«Процедуры»), хранение в 5 таблицах с идемпотентным parse по SHA-256 (удаление окончательное, без use_count), CLI `dsinfo parse/list/show/delete/use` + MCP-инструменты `dsinfo_*`, активный профиль-указатель; анализаторами пока не потребляется (заготовка под резолв процедура→пакет→продукт)
+- [x] Профили DiasoftSystemInfo (`dsinfo`): парсер по содержимому (WIN-1251, секции «Продукты Digital Q»/«Модули»/«Процедуры»), хранение в 5 таблицах с идемпотентным parse по SHA-256 (удаление окончательное, без use_count), CLI `dsinfo parse/list/show/delete/use` + MCP-инструменты `dsinfo_*`, активный профиль-указатель; профиль — контекст выбора линии в query/retcode/desc-search, обогащении RTI/TRC и review (`--dsinfo` / `dsinfo_id`)
 - [x] Пакетная индексация `update --files <список>`: формат списка един с `review --files`, резолв относительных записей от `root_path`, заякоренная канонизация регистра ДО lookup (без дубликатов поколений), pre-filter/hash как в полном прогоне, per-file ошибки (путь вне корня / отсутствует на диске), удаление отсутствующих файлов не выполняется; валидации флагов до баннера и NewDB
 - [x] Расцепление identity/walk-scope в update-пайплайне: `WalkScope` (full/dir/files) + `UpdateScopedStartedAt`; фикс 5 дефектов исторического `-p` — rel_path относительно `root_path` во всех режимах (+ backfill-лечение исторических строк), discovery источников всегда по identity-корню (без псевдопродуктов), `--modified=false -p` — ошибка валидации (прежде — уничтожение корпуса), `scan_runs.root_path` — корень конфигурации, баннер `walkScope=`
+- [x] Резолв include-директив в пакетной пост-обработке: точный batch-резолв + H-fallback по чанкам вместо per-file транзакции; резолв порядконезависимый, висячие ссылки `include_directives.resolved_file_id` устранены
+- [x] PAS/INC include-граф: директивы `{$I ...}`/`{$INCLUDE ...}` из `.pas`/`.inc`, индексация `.inc` PAS-пайплайном (сущности под псевдо-юнитами `pas_units`), счётчик `INC files` в сводке прогона
+- [x] Per-file профиль индексации: `logging.per_file_profile_enabled` / `per_file_profile_out`, разовый флаг `--profile-out`, сводка min/median/max по parse/copy/query/exec/commit/cpu и NDJSON-дамп пофайловых записей
+- [x] Прогресс прогона по фазам `preparing` → `indexing` → `post-processing` → `finalizing`: агрегатор под-стадий пост-обработки (`done k/N | running: ... | errors=N`), шаг и исход LSA, отчёт `Stage timings` с под-стадиями, `Finalizing`, `Total`, `Unaccounted`; строка `Hash unchanged` в Stats
 
 ## Лицензия
 

@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"time"
 
@@ -86,14 +87,38 @@ func decideLSARetrain(in lsaDecisionInput) (lsaRetrainDecision, int) {
 	return lsaDecisionDefer, in.State.Pending + delta
 }
 
+// lsaDeferredNote — заметка исхода отложенного переобучения: накопленные
+// изменения в процентах порога и абсолютные числа.
+func lsaDeferredNote(pending, threshold int) string {
+	if threshold <= 0 {
+		return fmt.Sprintf("deferred: pending %d", pending)
+	}
+	return fmt.Sprintf("deferred: pending %d%% (%d/%d)", 100*pending/threshold, pending, threshold)
+}
+
 // postProcessSpecLSA выполняет LSA-обучение и вставку vocab/embeddings.
 // Вызывается после всех параллельных постпроцессоров и профилирования продукта.
 // Политика переобучения: fingerprint корпуса (тексты + параметры + версии) и
 // кумулятивный порог изменений — см. decideLSARetrain и openspec change
 // lsa-quality-improvement (design D2).
+//
+// Под-стадия spec-lsa открывается до всех ранних выходов: шаг обучения
+// пишется деталью строки прогресса, исход решения — помощником finish в живую
+// деталь и в заметку отчёта Stage timings (дизайн D7 change
+// progress-phase-sectioning).
 func (idx *Indexer) postProcessSpecLSA(ctx context.Context, collector *statsCollector) {
+	defer collector.Substage(substageSpecLSA)()
+	step := func(detail string) {
+		collector.SubstageDetail(substageSpecLSA, detail)
+	}
+	finish := func(outcome string) {
+		collector.SubstageDetail(substageSpecLSA, outcome)
+		collector.SubstageNote(substageSpecLSA, outcome)
+	}
+
 	cfg := config.Get()
 	if cfg == nil || !cfg.Spec.LSAEnabled {
+		finish("skipped: disabled")
 		return
 	}
 
@@ -134,23 +159,21 @@ func (idx *Indexer) postProcessSpecLSA(ctx context.Context, collector *statsColl
 	}
 	state, previousGeneration := selectLSADecisionState(loadedState, loadedModel, hasGeneration)
 
-	setStage := func(stage string) {
-		collector.Add(func(stats *model.ScanStats) { stats.Stage = stage })
-	}
-	defer setStage("") // сброс стадии для прогресс-репортера при любом выходе
-
-	setStage("spec-lsa: load corpus")
+	step("load corpus")
 	caps, err := idx.db.LoadAllSpecCapabilitiesWithReqsForLSA(ctx)
 	if err != nil {
 		idx.logError("<post-processing>", "spec-lsa: error loading capabilities: %v", err)
+		finish("failed: load corpus")
 		return
 	}
 
 	nDocs := len(caps)
 	if nDocs == 0 {
+		finish("skipped: empty corpus")
 		return
 	}
 	if nDocs < cfg.Spec.LSAMinCorpus {
+		finish("skipped: small corpus")
 		return
 	}
 
@@ -180,8 +203,10 @@ func (idx *Indexer) postProcessSpecLSA(ctx context.Context, collector *statsColl
 
 	switch decision {
 	case lsaDecisionSkipIdempotent:
+		finish("skipped: corpus unchanged")
 		return
 	case lsaDecisionDefer:
+		finish(lsaDeferredNote(newPending, cfg.Spec.RetrainThreshold()))
 		state.Pending = newPending
 		state.RetryFingerprint = ""
 		if err := specfts.SaveLSAState(statePath, state); err != nil {
@@ -206,36 +231,40 @@ func (idx *Indexer) postProcessSpecLSA(ctx context.Context, collector *statsColl
 	}
 	if err := specfts.SaveLSAState(statePath, retryState); err != nil {
 		idx.logError("<post-processing>", "spec-lsa: retry marker save error: %v", err)
+		finish("failed: save state")
 		return
 	}
 
 	// Построение словаря
-	setStage("spec-lsa: build vocab")
+	step("build vocab")
 	vocab := specfts.BuildVocab(docs, cfg.Spec.LSAMinDF, cfg.Spec.LSAMaxDF)
 	if len(vocab.Terms) == 0 {
+		finish("skipped: empty vocab")
 		return
 	}
 
 	// TF-IDF матрица
-	setStage("spec-lsa: tf-idf matrix")
+	step("tf-idf matrix")
 	tfidf := vocab.TFIDFMatrix(docs)
 
 	// SVD
-	setStage("spec-lsa: svd (may take 1-2 min)")
+	step("svd (may take 1-2 min)")
 	k := cfg.Spec.LSAK
 	u, s, vt, err := specfts.SVD(tfidf, k)
 	if err != nil {
 		idx.logError("<post-processing>", "spec-lsa: SVD error: %v", err)
+		finish("failed: svd")
 		return
 	}
 	if u == nil || s == nil || vt == nil {
 		idx.logError("<post-processing>", "spec-lsa: SVD returned nil")
+		finish("failed: svd")
 		return
 	}
 	actualK := len(s)
 
 	// Сохранение модели в файл
-	setStage("spec-lsa: save model + vocab + embeddings")
+	step("save model + vocab + embeddings")
 	generation := fingerprint
 	lsaModel := &specfts.LSAModel{
 		Generation: generation,
@@ -275,15 +304,18 @@ func (idx *Indexer) postProcessSpecLSA(ctx context.Context, collector *statsColl
 	tempPath, err := specfts.WriteLSAModelTemp(lsaModel, modelPath)
 	if err != nil {
 		idx.logError("<post-processing>", "spec-lsa: save model temp error: %v", err)
+		finish("failed: save model")
 		return
 	}
 	if err := idx.db.PublishSpecLSAGeneration(ctx, generation, vocabTerms, embeddings); err != nil {
 		_ = os.Remove(tempPath)
 		idx.logError("<post-processing>", "spec-lsa: publish generation error: %v", err)
+		finish("failed: publish")
 		return
 	}
 	if err := specfts.ActivateLSAModel(tempPath, modelPath); err != nil {
 		idx.logError("<post-processing>", "spec-lsa: activate model error: %v", err)
+		finish("failed: activate model")
 		return
 	}
 	// Модель и её состояние сохранены атомарно по факту успеха: state пишется последним,
@@ -299,8 +331,10 @@ func (idx *Indexer) postProcessSpecLSA(ctx context.Context, collector *statsColl
 		TrainedAt:        time.Now(), // локальное время оператора
 	}); err != nil {
 		idx.logError("<post-processing>", "spec-lsa: state save error: %v", err)
+		finish("failed: save state")
 		return
 	}
+	finish("retrained")
 	if err := idx.db.DeleteSpecLSAGenerationsExcept(ctx, generation, previousGeneration); err != nil {
 		idx.logError("<post-processing>", "spec-lsa: stale generation cleanup error: %v", err)
 	}

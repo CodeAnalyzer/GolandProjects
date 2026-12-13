@@ -1,9 +1,9 @@
 # CodeBase
 
 Основной проект workspace: локальный индексатор исходников Diasoft 5NT
-(SQL, H, PAS, INC, JS, SMF, DFM, TPR, RPT, XML, MD, YAML; опционально `.t01`)
+(SQL, H, PAS, INC, JS, SMF, DFM, TPR, RPT, XML, MD, YAML, LST; опционально `.t01`)
 для семантической навигации по кодовой базе, статического анализа SQL,
-анализа RTI/TRC логов и MCP-сервера.
+анализа RTI/TRC логов, профилей DiasoftSystemInfo и MCP-сервера.
 
 ## Контекст работы
 
@@ -16,6 +16,9 @@
 - **Review** (`review`) — статические проверки SQL перед деплоем.
 - **RTI-анализатор** (`rti`) — разбор и анализ RTI/HRTI трейс-логов.
 - **TRC-анализатор** (`trc`) — разбор `.trc`/`.xml`/`.xel` SQL Server Profiler.
+- **DiasoftSystemInfo** (`dsinfo`) — профили выгрузок DiasoftSystemInfo: контекст
+  выбора линии продукта для query/retcode/desc-search, обогащения RTI/TRC и review
+  (`--dsinfo` / `dsinfo_id`).
 - **MCP-сервер** (`mcp`) — JSON-RPC over stdio, те же возможности для агентов.
 
 Реальный источник данных для отладки — проекты **FA** (`D:/GITHUB/GolandProjects/FA`),
@@ -30,31 +33,37 @@
 2. **Транспорт MCP** — `internal/mcp/`: stdio JSON-RPC, registry инструментов,
    пагинация крупных ответов, профили (`query`/`rti`/`trc`/`review`).
 3. **Сервисный слой** (`*svc`) — `querysvc`, `specsvc`, `systemsvc`, `rtisvc`,
-   `trcsvc`, `reviewsvc`: тонкие обёртки над доменными пакетами, общие для CLI и MCP.
+   `trcsvc`, `reviewsvc`, `dsinfosvc`: тонкие обёртки над доменными пакетами,
+   общие для CLI и MCP.
 4. **Доменные пакеты**:
-   - `internal/indexer/` — оркестрация пайплайна (`runner.go`: `InitCtx`/`UpdateCtx`),
+   - `internal/indexer/` — оркестрация пайплайна (`runner.go`: `InitCtx`/`UpdateCtx`
+     и их варианты с подготовительными фазами — `InitCtxStartedAt`/`UpdateScopedStartedAt`,
+     точки входа CLI),
      пост-обработка (`indexer_postprocess_*.go`, `indexer_relations.go`).
    - `internal/parser/*/` — парсеры по форматам: `sql`, `h`, `pas`, `dfm`, `js`,
-     `smf`, `tpr`, `rpt`, `dsxml`, `apimacro`, `openspecmd`, `retcode`.
+     `smf`, `tpr`, `rpt`, `dsxml`, `apimacro`, `openspecmd`, `retcode`, `lst`.
    - `internal/query/` — запросы к индексу; `internal/specsvc/` + `internal/specfts/`
      — спеки и поиск (tsvector + LSA).
    - `internal/rti/`, `internal/trc/`, `internal/review/` — логика анализаторов.
+   - `internal/dsinfo/` — парсер DiasoftSystemInfo CSV; `internal/branchkey/` —
+     нормализация имён продуктов и branch_key (общая для манифеста и git-веток).
 5. **Персистентность** — `internal/store/`: PostgreSQL (schema, batch insert,
    lookup, scan runs, spec-*, stats snapshot, LSA).
-6. **Инфраструктура** — `internal/config/`, `encoding/`, `fswalk/`, `model/`,
-   `util/`, `errs/`.
+6. **Инфраструктура** — `internal/config/`, `encoding/`, `fswalk/`, `filelist/`,
+   `branchkey/`, `model/`, `util/`, `errs/`.
 
 Поток данных: walk → decode → parse → `model.*` → batch store → relations
 post-processing → spec-профили → LSA.
 
 ### Точки входа
 
-- `main.go` → `cmd.Execute()` (`cmd/root.go`); версия `0.9.2`, build `1539`.
+- `main.go` → `cmd.Execute()` (`cmd/root.go`); версия `0.9.6`, build `1758`.
 - CLI-команды: `init`, `update`, `query`, `stats`, `health`, `review`, `rti`,
-  `trc`, `mcp`.
+  `trc`, `dsinfo`, `mcp`.
 - MCP: `cmd/mcp.go` → `mcp.RunStdio(version, profile, logger)` — JSON-RPC over
   stdin/stdout; `--profile` ограничивает набор инструментов.
-- Индексация: `indexer.New(db, cfg).InitCtx(...)` / `.UpdateCtx(...)`.
+- Индексация: `indexer.New(db, cfg).InitCtxStartedAt(...)` /
+  `.UpdateScopedStartedAt(...)`.
 
 ## Специфика реализации
 
@@ -62,13 +71,19 @@ post-processing → spec-профили → LSA.
   включая TPR и препроцессированные `.t01`; MD — авто (UTF-8 → CP1251), YAML — UTF-8.
 - **Параллельная индексация**: worker-пулы, per-file транзакция
   (`processFileCtx`: batch-вставки + SELECT-back резолвы в одном COMMIT).
-- **Отложенный резолв**: `pending*`-ссылки (классы/методы/поля, вызовы, фрагменты,
-  JS, `.t01`-подписчики, API-макросы) собираются при парсинге и резолвятся глобально
-  в параллельной пост-обработке; `DELETE` выполняется до горутин.
+- **Отложенный резолв**: `pending*`-ссылки (классы/методы, вызовы, фрагменты,
+  JS, `.t01`-подписчики, API-макросы, include-директивы) собираются при парсинге и
+  резолвятся глобально в параллельной пост-обработке; `DELETE` выполняется до горутин.
 - **Инкрементальный update**: pre-filter по mtime+size, hash SHA-256,
   каскадное удаление устаревших/исчезнувших файлов.
+- **Прогресс прогона**: фазы `preparing` → `indexing` → `post-processing` →
+  `finalizing` (`statsCollector` и чистый рендер `renderProgressLine` в
+  `indexer.go`, репортер `startProgressReporter`); под-стадии пост-обработки —
+  `collector.Substage(id)`; отчёт `Stage timings` — `formatPipelineTimings` в
+  `cmd/init.go`. Machine-readable режимы (`--json`, MCP) фазы не отражают.
 - **LSA/лексика**: `specfts` (tokenizer, TF-IDF, LSA через gonum SVD),
-  sidecar-модель `spec_lsa_model.bin` + `spec_lsa_state.json`; `stats_snapshot`.
+  две независимые sidecar-модели — `spec_lsa_*` (спеки) и `desc_lsa_*` (описания
+  процедур/контрактов): `_model.bin`, `_state.json`, `_embeddings.bin`; `stats_snapshot`.
 - **Machine-readable contract**: `--json` envelope (`success`, `format_version=1.0`,
   `command`, `count`, `items`, `meta`), `--summary`, `--ndjson`; banner подавляется,
   ошибки — structured JSON, пустые результаты — `[]`; при ошибке exit code
@@ -102,8 +117,8 @@ post-processing → spec-профили → LSA.
 
 - `openspec/config.yaml` — конфигурация и контекст продукта.
 - `openspec/specs/<domain>/<feature>/spec.md` — источник истины. Домены:
-  `indexing`, `query`, `review`, `rti-analysis`, `trc-analysis`, `mcp-server`,
-  `infrastructure`.
+  `indexing`, `query`, `review`, `rti-analysis`, `trc-analysis`, `dsinfo-analysis`,
+  `mcp-server`, `infrastructure`.
 - `openspec/changes/<name>/` — незавершённое изменение: `proposal.md` (why),
   `design.md` (how), `tasks.md` (steps), `specs/` (дельта, зеркалит `specs/`).
 - `openspec/changes/archive/<date>-<name>/` — завершённые изменения.

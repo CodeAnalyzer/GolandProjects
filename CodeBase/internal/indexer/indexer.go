@@ -164,9 +164,59 @@ type PendingIncludeRef struct {
 	Candidates  []IncludePathCandidate
 }
 
+// substageDef — строка канонического списка под-стадий пост-обработки.
+type substageDef struct {
+	id         model.SubstageID
+	updateOnly bool
+}
+
+const (
+	substageSpecLSA model.SubstageID = "spec-lsa"
+	substageDescLSA model.SubstageID = "desc-lsa"
+	// skippedNote — заметка под-стадии, не начавшей работы к моменту выхода из прогона.
+	skippedNote = "skipped: not run"
+)
+
+// postSubstages — канонический набор и порядок под-стадий пост-обработки
+// (дизайн D3 change progress-phase-sectioning): 15 для инкрементального
+// update, 13 для init/rebuild. Порядок списка — порядок имён в строке
+// прогресса и в Stage timings.
+var postSubstages = []substageDef{
+	{id: "reconcile", updateOnly: true},
+	{id: "stale-files", updateOnly: true},
+	{id: "fts-backfill"},
+	{id: "include-directives"},
+	{id: "pas-references"},
+	{id: "sql-calls"},
+	{id: "callback-events"},
+	{id: "retcodes"},
+	{id: "sql-fragments"},
+	{id: "spec-mentions"},
+	{id: "spec-deps"},
+	{id: "spec-profiles"},
+	{id: substageSpecLSA},
+	{id: substageDescLSA},
+	{id: "cleanup-branches"},
+}
+
+// statsCollector — накопитель статистики прогона. Помимо счётчиков файлов
+// хранит состояние под-стадий пост-обработки (дизайн D2
+// change progress-phase-sectioning): активные под-стадии публикуются в
+// снапшот новым срезом PostRunning (copy-on-write), тайминги и заметки
+// остаются в коллекторе и выдаются только в финальный отчёт.
+// Нулевое значение готово к работе и соответствует режиму init/rebuild.
 type statsCollector struct {
 	mu    sync.RWMutex
 	stats model.ScanStats
+
+	postIDs      []model.SubstageID       // канонический список режима прогона
+	postIndex    map[model.SubstageID]int // id → индекс в postIDs/postTimes
+	postActive   map[model.SubstageID]struct{}
+	postStart    map[model.SubstageID]time.Time
+	postRan      []bool           // под-стадия начиналась
+	postTimes    []int64          // elapsed закрытых под-стадий, мс
+	postNotes    []string         // заметки для финального отчёта
+	postDetailID model.SubstageID // под-стадия — владелец stats.PostDetail
 }
 
 type indexedFileJob struct {
@@ -184,6 +234,151 @@ func (c *statsCollector) Snapshot() model.ScanStats {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.stats
+}
+
+// newStatsCollector создаёт коллектор с каноническим списком под-стадий
+// режима прогона: isUpdate=true — инкрементальный update (N=15), иначе
+// init/rebuild (N=13).
+func newStatsCollector(isUpdate bool) *statsCollector {
+	c := &statsCollector{}
+	c.mu.Lock()
+	c.initPostSubstagesLocked(isUpdate)
+	c.mu.Unlock()
+	return c
+}
+
+// initPostSubstagesLocked строит канонический список режима; вызывается один
+// раз — до первого обращения к под-стадиям.
+func (c *statsCollector) initPostSubstagesLocked(isUpdate bool) {
+	c.postIndex = make(map[model.SubstageID]int, len(postSubstages))
+	c.postActive = make(map[model.SubstageID]struct{})
+	c.postStart = make(map[model.SubstageID]time.Time)
+	for _, def := range postSubstages {
+		if def.updateOnly && !isUpdate {
+			continue
+		}
+		c.postIndex[def.id] = len(c.postIDs)
+		c.postIDs = append(c.postIDs, def.id)
+		c.postRan = append(c.postRan, false)
+		c.postTimes = append(c.postTimes, 0)
+		c.postNotes = append(c.postNotes, "")
+	}
+	c.stats.PostTotal = len(c.postIDs)
+}
+
+// ensurePostLocked — ленивая инициализация нулевого значения (init/rebuild).
+func (c *statsCollector) ensurePostLocked() {
+	if c.postIndex != nil {
+		return
+	}
+	c.initPostSubstagesLocked(false)
+}
+
+// publishRunningLocked пересобирает опубликованный срез PostRunning в
+// каноническом порядке: читатели старых снапшотов держат прежний срез.
+func (c *statsCollector) publishRunningLocked() {
+	if len(c.postActive) == 0 {
+		c.stats.PostRunning = nil
+		return
+	}
+	running := make([]model.SubstageID, 0, len(c.postActive))
+	for _, def := range postSubstages {
+		if _, active := c.postActive[def.id]; active {
+			running = append(running, def.id)
+		}
+	}
+	c.stats.PostRunning = running
+}
+
+// SetPhase переключает фазу прогона для прогресс-репортера.
+func (c *statsCollector) SetPhase(p model.RunPhase) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stats.Phase = p
+}
+
+// Substage открывает под-стадию пост-обработки и возвращает функцию её
+// закрытия для defer. Идентификатор вне списка режима прогона (например,
+// reconcile в init) игнорируется — возвращается no-op.
+func (c *statsCollector) Substage(id model.SubstageID) func() {
+	c.mu.Lock()
+	c.ensurePostLocked()
+	idx, known := c.postIndex[id]
+	if !known {
+		c.mu.Unlock()
+		return func() {}
+	}
+	c.postActive[id] = struct{}{}
+	c.postStart[id] = time.Now()
+	c.publishRunningLocked()
+	c.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			c.ensurePostLocked()
+			if _, active := c.postActive[id]; !active {
+				c.mu.Unlock()
+				return
+			}
+			delete(c.postActive, id)
+			c.postTimes[idx] = time.Since(c.postStart[id]).Milliseconds()
+			delete(c.postStart, id)
+			c.postRan[idx] = true
+			c.stats.PostDone++
+			if c.postDetailID == id {
+				c.postDetailID = ""
+				c.stats.PostDetail = ""
+			}
+			c.publishRunningLocked()
+			c.mu.Unlock()
+		})
+	}
+}
+
+// SubstageDetail задаёт текущий шаг активной под-стадии (например, "svd").
+// Для неактивной под-стадии вызов игнорируется: деталь показывается только
+// вместе с именем под-стадии.
+func (c *statsCollector) SubstageDetail(id model.SubstageID, detail string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensurePostLocked()
+	if _, active := c.postActive[id]; !active {
+		return
+	}
+	c.postDetailID = id
+	c.stats.PostDetail = detail
+}
+
+// SubstageNote задаёт заметку под-стадии для финального отчёта (исход
+// решения LSA: retrained / skipped / deferred / failed).
+func (c *statsCollector) SubstageNote(id model.SubstageID, note string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensurePostLocked()
+	if idx, known := c.postIndex[id]; known {
+		c.postNotes[idx] = note
+	}
+}
+
+// SubstageTimings возвращает тайминги под-стадий в каноническом порядке для
+// финального отчёта; не начатые к моменту вызова помечаются skipped.
+func (c *statsCollector) SubstageTimings() []model.SubstageTiming {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensurePostLocked()
+	out := make([]model.SubstageTiming, 0, len(c.postIDs))
+	for i, id := range c.postIDs {
+		timing := model.SubstageTiming{ID: id, Ms: c.postTimes[i], Note: c.postNotes[i]}
+		// Явная заметка невыполнявшейся под-стадии (например, «skipped:
+		// disabled») информативнее общей пометки и сохраняется.
+		if !c.postRan[i] && timing.Note == "" {
+			timing.Note = skippedNote
+		}
+		out = append(out, timing)
+	}
+	return out
 }
 
 func mergeScanStats(dst *model.ScanStats, src *model.ScanStats) {
@@ -2099,32 +2294,141 @@ func (idx *Indexer) buildIncludePathCandidates(sourcePath string, includePath st
 	return candidates
 }
 
-func startProgressReporter(mode string, snapshot func() model.ScanStats) func() {
+// progressLineWidth — бюджет длины строки фазы post-processing (спека
+// «Агрегатор под-стадий пост-обработки»).
+const progressLineWidth = 120
+
+// renderProgressLine строит кадр строки прогресса по снапшоту и возвращает
+// ключ фазы (preparing / indexing / post-processing / finalizing). Чистая
+// функция (дизайн D1/D4/D9): репортер только печатает строку по тику.
+// Только ASCII: не-ASCII в перенаправленном выводе консоли Windows
+// превращается в '?'.
+func renderProgressLine(frame rune, stats model.ScanStats) (line string, phase string) {
+	switch {
+	case stats.Phase == model.RunPhaseFinalizing:
+		line = fmt.Sprintf("finalizing %c", frame)
+		if stats.Stage != "" {
+			line += " " + stats.Stage
+		}
+		return line, "finalizing"
+	case stats.Phase == model.RunPhasePostProcessing:
+		return renderPostProcessingLine(frame, stats), "post-processing"
+	case stats.Stage != "":
+		// Подготовительная стадия «preparing: …»: фаза — префикс до «: »,
+		// деталь — остаток. Стадия без «: » целиком считается фазой.
+		prefix, detail, found := strings.Cut(stats.Stage, ": ")
+		if !found {
+			return fmt.Sprintf(" %c %s", frame, stats.Stage), stats.Stage
+		}
+		return fmt.Sprintf("%s %c %s", prefix, frame, detail), prefix
+	default:
+		// unchanged — файлы, пройденные обходом, но не индексировавшиеся:
+		// пропуск по mtime+size плюс совпавший хеш содержимого (дизайн D5).
+		return fmt.Sprintf("indexing %c scanned=%d indexed=%d unchanged=%d errors=%d",
+			frame, stats.FilesScanned, stats.FilesIndexed,
+			stats.PreFilteredFiles+stats.HashUnchangedFiles, stats.Errors), "indexing"
+	}
+}
+
+// renderPostProcessingLine — агрегатор под-стадий пост-обработки:
+// `post-processing <кадр> done k/N | running: a, b: <деталь> | errors=N`.
+// При переполнении бюджета список running сокращается с хвостом `+N`, затем
+// деталь усекается с «...». Сегмент errors= не опускается никогда: строка
+// фазы всегда содержит общее число ошибок прогона (спека).
+func renderPostProcessingLine(frame rune, stats model.ScanStats) string {
+	header := fmt.Sprintf("post-processing %c done %d/%d", frame, stats.PostDone, stats.PostTotal)
+	errorsSeg := fmt.Sprintf(" | errors=%d", stats.Errors)
+	if len(stats.PostRunning) == 0 {
+		return header + errorsSeg
+	}
+
+	// Деталь одна (LSA идут последовательно) и принадлежит последнему
+	// активному имени в каноническом порядке.
+	items := make([]string, len(stats.PostRunning))
+	for i, id := range stats.PostRunning {
+		items[i] = string(id)
+	}
+	if stats.PostDetail != "" {
+		items[len(items)-1] += ": " + stats.PostDetail
+	}
+
+	assemble := func(n int, withErrors bool) string {
+		line := header + " | running: " + strings.Join(items[:n], ", ")
+		if hidden := len(items) - n; hidden > 0 {
+			line += fmt.Sprintf(" +%d", hidden)
+		}
+		if withErrors {
+			line += errorsSeg
+		}
+		return line
+	}
+
+	for n := len(items); n >= 1; n-- {
+		if line := assemble(n, true); len(line) <= progressLineWidth {
+			return line
+		}
+	}
+	// Осталось одно имя и всё ещё не влезает — усекается только деталь.
+	// Деталь показывается у единственного активного имени (len(items)==1):
+	// при нескольких активных сокращение списка раньше скрыло имя владельца.
+	line := assemble(1, true)
+	if len(items) == 1 && stats.PostDetail != "" {
+		// Доступная ширина детали: из строки без детали вычитается суффикс «...».
+		available := progressLineWidth - (len(line) - len(stats.PostDetail)) - len("...")
+		if available < 0 {
+			available = 0
+		}
+		items[0] = string(stats.PostRunning[0]) + ": " + stats.PostDetail[:available] + "..."
+		line = assemble(1, true)
+	}
+	return line
+}
+
+// renderClosingFrame — закрывающий кадр фазы перед её фиксацией: строка
+// предыдущей фазы по актуальному снапшоту. Между последним тиком и сменой
+// фазы счётчики успевают дойти до итоговых значений (scanned=N, k=N), а
+// напечатанный кадр их уже не покажет. Для фаз без счётчиков (preparing,
+// finalizing) закрывающий кадр не нужен.
+func renderClosingFrame(frame rune, stats model.ScanStats, phase string) string {
+	switch phase {
+	case "indexing":
+		closing := stats
+		closing.Phase, closing.Stage = model.RunPhaseDefault, ""
+		line, _ := renderProgressLine(frame, closing)
+		return line
+	case "post-processing":
+		closing := stats
+		closing.Phase = model.RunPhasePostProcessing
+		return renderPostProcessingLine(frame, closing)
+	}
+	return ""
+}
+
+func startProgressReporter(snapshot func() model.ScanStats) func() {
 	done := make(chan struct{})
-	var once sync.Once
+	var closeOnce sync.Once
+	var wg sync.WaitGroup
 	frames := []rune{'|', '/', '-', '\\'}
-	lastLen := 0 // длина предыдущей строки: новая дополняется пробелами,
-	// чтобы затирать более длинный предыдущий кадр (артефакты \r)
-	// currentPhase — режим строки прогресса: mode (счётчики) или префикс
-	// стадии (spec-lsa/desc-lsa). Переход между фазами фиксирует предыдущую
-	// строку переводом строки: фаза живёт на собственной строке и не
-	// удлиняет строку другой фазы (иначе кадр шире консоли переносится и
-	// \r-тики множат хвосты). Смена под-стадии внутри фазы (spec-lsa:
-	// tf-idf matrix → svd) обновляет деталь на той же строке.
-	currentPhase := mode
-	printed := false // был ли напечатан хотя бы один кадр: перевод строки
-	// перед ПЕРВОЙ фазой не печатается — строка прогресса ещё пуста (cmd
-	// мог оставить курсор в начале затёртой prep-строки схемы), лишний \n
-	// создал бы пустую строку/зафиксировал бы её с несрезанным хвостом.
+	wg.Add(1)
 
 	go func() {
+		defer wg.Done()
 		ticker := time.NewTicker(progressInterval)
 		defer ticker.Stop()
 		frameIndex := 0
+		lastLen := 0 // длина предыдущего кадра: новый дополняется пробелами,
+		// чтобы затирать более длинный предыдущий кадр (артефакты \r)
+		currentPhase := ""
+		printed := false // был ли напечатан хотя бы один кадр: перевод строки
+		// перед ПЕРВОЙ фазой не печатается — строка прогресса ещё пуста (cmd
+		// мог оставить курсор в начале затёртой prep-строки схемы), лишний \n
+		// создал бы пустую строку/зафиксировал бы её с несрезанным хвостом.
 
 		for {
 			select {
 			case <-done:
+				// Затирание строки гарантированно выполнено до первой строки
+				// итогового отчёта: stop() ждёт завершения горутины (дизайн D8).
 				clear := lastLen
 				if clear < 80 {
 					clear = 80
@@ -2132,48 +2436,24 @@ func startProgressReporter(mode string, snapshot func() model.ScanStats) func() 
 				fmt.Printf("\r%s\r", strings.Repeat(" ", clear))
 				return
 			case <-ticker.C:
-				stats := snapshot()
 				frame := frames[frameIndex%len(frames)]
-
-				// Фаза: mode для счётчиков, префикс стадии до «: » — для
-				// длинных стадий («spec-lsa: svd» → «spec-lsa»). Стадия без
-				// «: » целиком считается фазой.
-				phase := mode
-				prefix, detail := "", ""
-				if stats.Stage != "" {
-					var found bool
-					prefix, detail, found = strings.Cut(stats.Stage, ": ")
-					if found {
-						phase = prefix
-					} else {
-						prefix, detail, phase = "", stats.Stage, stats.Stage
-					}
-				}
+				stats := snapshot()
+				line, phase := renderProgressLine(frame, stats)
+				// Каждая фаза живёт на собственной строке и не удлиняет строку
+				// другой фазы (иначе кадр шире консоли переносится и \r-тики
+				// множат хвосты): смена фазы фиксирует предыдущую строку —
+				// после закрывающего кадра с итоговыми счётчиками.
 				if phase != currentPhase && printed {
-					// Смена фазы (счётчики↔spec-lsa↔desc-lsa):
-					// фиксируем предыдущую строку и начинаем новую.
+					if closing := renderClosingFrame(frame, stats, currentPhase); closing != "" {
+						if len(closing) < lastLen {
+							closing += strings.Repeat(" ", lastLen-len(closing))
+						}
+						fmt.Printf("\r%s", closing)
+					}
 					fmt.Print("\n")
 					lastLen = 0
 				}
 				currentPhase = phase
-				var line string
-				if stats.Stage == "" {
-					line = fmt.Sprintf(
-						"%s %c scanned=%d indexed=%d post-processed=%d errors=%d",
-						mode,
-						frame,
-						stats.FilesScanned,
-						stats.FilesIndexed,
-						stats.PostProcessed,
-						stats.Errors,
-					)
-				} else {
-					// Длинная стадия (например, LSA SVD ~1-2 мин) — собственный
-					// спиннер на строке фазы, смена под-стадии перезаписывает
-					// деталь на месте. Формат однотипен строке счётчиков:
-					// «desc-lsa / svd (...)» как «rebuild \ scanned=...».
-					line = fmt.Sprintf("%s %c %s", prefix, frame, detail)
-				}
 				if len(line) < lastLen {
 					line += strings.Repeat(" ", lastLen-len(line))
 				}
@@ -2186,8 +2466,9 @@ func startProgressReporter(mode string, snapshot func() model.ScanStats) func() 
 	}()
 
 	return func() {
-		once.Do(func() {
+		closeOnce.Do(func() {
 			close(done)
+			wg.Wait()
 		})
 	}
 }

@@ -61,26 +61,30 @@ func (idx *Indexer) walkerPatterns() ([]string, []string) {
 }
 
 func (idx *Indexer) InitCtx(ctx context.Context, rootPath string, parallel int) (*model.ScanStats, error) {
-	return idx.runInitPipeline(ctx, rootPath, parallel, "init", time.Now())
+	return idx.runInitPipeline(ctx, rootPath, parallel, time.Now())
 }
 
 // InitCtxStartedAt — вариант InitCtx с внешней точкой отсчёта
 // подготовительного окна (до InitSchema/NewDB в cmd): работа схемы БД
 // атрибутируется в PrepMiscMs (change update-startup-visibility).
 func (idx *Indexer) InitCtxStartedAt(ctx context.Context, rootPath string, parallel int, prepStartedAt time.Time) (*model.ScanStats, error) {
-	return idx.runInitPipeline(ctx, rootPath, parallel, "init", prepStartedAt)
+	return idx.runInitPipeline(ctx, rootPath, parallel, prepStartedAt)
 }
 
 // runInitPipeline — штатный init-пайплайн: walk без pre-filter → парсинг →
-// batch insert → пост-обработка → LSA. progressLabel — метка в строке
-// прогресс-репортера ("init" при первичной индексации, "rebuild" при полной
-// пересборке из update --modified=false). prepStartedAt — точка отсчёта
+// batch insert → пост-обработка → LSA. Используется при первичной индексации
+// и при полной пересборке из update --modified=false; строка обхода в обоих
+// режимах — «indexing», режим виден в баннере (change
+// progress-phase-sectioning). prepStartedAt — точка отсчёта
 // подготовительного окна (InitSchema в cmd для InitCtxStartedAt).
-func (idx *Indexer) runInitPipeline(ctx context.Context, rootPath string, parallel int, progressLabel string, prepStartedAt time.Time) (*model.ScanStats, error) {
+func (idx *Indexer) runInitPipeline(ctx context.Context, rootPath string, parallel int, prepStartedAt time.Time) (*model.ScanStats, error) {
 	// Репортер стартует до всех подготовительных фаз (change
-	// update-startup-visibility): discovery виден стадией до walk.
-	collector := &statsCollector{}
-	stopProgress := startProgressReporter(progressLabel, collector.Snapshot)
+	// update-startup-visibility): discovery виден стадией до walk. Стадия
+	// «preparing: starting» выставляется до старта репортера, чтобы медленный
+	// CreateScanRun не рисовал ложный кадр «indexing … scanned=0».
+	collector := newStatsCollector(false)
+	collector.Add(func(stats *model.ScanStats) { stats.Stage = "preparing: starting" })
+	stopProgress := startProgressReporter(collector.Snapshot)
 	defer stopProgress()
 	// Дамп профилировщика финализируется на любом выходе пайплайна
 	// (в т.ч. при отмене — записанное остаётся в файле).
@@ -139,14 +143,20 @@ errorLoopInit:
 		// (walk-phase-roundtrip-cleanup): вставки файлов не заполняют
 		// search_vector, строки с NULL получают вектор одним проходом
 		// по каждой таблице до старта пост-обработки.
-		if err := idx.db.BackfillSearchVectors(ctx); err != nil {
-			return nil, fmt.Errorf("failed to backfill search vectors: %w", err)
+		collector.SetPhase(model.RunPhasePostProcessing)
+		endBackfill := collector.Substage("fts-backfill")
+		backfillErr := idx.db.BackfillSearchVectors(ctx)
+		endBackfill()
+		if backfillErr != nil {
+			return nil, fmt.Errorf("failed to backfill search vectors: %w", backfillErr)
 		}
 		idx.runPostProcessingParallel(ctx, collector, parallel)
 	}
 	// Очистка устаревших линий (без файлов, до discovery) — после пост-
 	// обработки, когда индексация файлов завершена.
+	endCleanup := collector.Substage("cleanup-branches")
 	idx.cleanupStaleBranches(ctx, discoveryCutoff)
+	endCleanup()
 	postProcessDone := time.Now()
 	stats := collector.Snapshot()
 	// Подготовительное окно init: схема (через prepStartedAt из cmd) +
@@ -156,6 +166,15 @@ errorLoopInit:
 	stats.WalkSaveMs = walkSaveDone.Sub(walkStart).Milliseconds()
 	stats.ProcessMs = 0 // Init: saveFile+processFile в одном цикле, per-phase через SaveMs/ParseMs
 	stats.PostProcessMs = postProcessDone.Sub(walkSaveDone).Milliseconds()
+	return idx.finalizeRun(ctx, rootPath, collector, scanRunID, &stats, prepStartedAt, postProcessDone)
+}
+
+// finalizeRun — фаза финализации прогона (change progress-phase-sectioning):
+// фиксация scan run и ANALYZE под строкой «finalizing», затем итоговые
+// тайминги (дизайн D6): FinalizingMs — интервал фазы, TotalMs — от старта
+// прогона до завершения финализации, UnaccountedMs — часть Total, не
+// покрытая таймингами верхнего уровня, PostSubstageMs — тайминги под-стадий.
+func (idx *Indexer) finalizeRun(ctx context.Context, rootPath string, collector *statsCollector, scanRunID int64, stats *model.ScanStats, prepStartedAt, postProcessDone time.Time) (*model.ScanStats, error) {
 	status := "completed"
 	if stats.Errors > 0 {
 		status = "completed_with_errors"
@@ -169,6 +188,9 @@ errorLoopInit:
 		defer cancel()
 		status = "canceled"
 	}
+
+	collector.SetPhase(model.RunPhaseFinalizing)
+	collector.Add(func(s *model.ScanStats) { s.Stage = "scan run" })
 	if err := idx.db.UpdateScanRun(finalizeCtx, scanRunID, stats.FilesScanned, stats.FilesIndexed, stats.Errors, stats.EncodingRefined, stats.XMLSkipped, status); err != nil {
 		return nil, fmt.Errorf("failed to finalize scan run: %w", err)
 	}
@@ -176,11 +198,26 @@ errorLoopInit:
 	// bottlenecks): свежая статистика планировщика после массовых
 	// вставок/удалений. Ошибка — предупреждение в лог индексатора, статус
 	// прогона уже зафиксирован и не меняется.
+	collector.Add(func(s *model.ScanStats) { s.Stage = "analyze" })
 	idx.analyzeAfterRun(ctx, rootPath)
+	finalizeDone := time.Now()
+
+	stats.FinalizingMs = finalizeDone.Sub(postProcessDone).Milliseconds()
+	stats.TotalMs = finalizeDone.Sub(prepStartedAt).Milliseconds()
+	// Интервалы не перекрываются и округляются вниз до мс, поэтому
+	// Unaccounted неотрицателен по построению; тайминги параллельных
+	// под-стадий в баланс не входят — учтён wall-clock PostProcessMs.
+	stats.UnaccountedMs = stats.TotalMs - (stats.PrepMiscMs + stats.DiscoveryMs + stats.PrepPathsMs +
+		stats.SafetyNetMs + stats.StateLoadMs + stats.WalkSaveMs + stats.ProcessMs +
+		stats.PostProcessMs + stats.FinalizingMs)
+	stats.PostSubstageMs = collector.SubstageTimings()
+	// Снимок взят до финализации; возвращаемая структура описывает
+	// завершённый прогон и заканчивается фазой finalizing.
+	stats.Phase = model.RunPhaseFinalizing
 	if ctx.Err() != nil {
-		return &stats, ctx.Err()
+		return stats, ctx.Err()
 	}
-	return &stats, nil
+	return stats, nil
 }
 
 func (idx *Indexer) Init(rootPath string, parallel int) (*model.ScanStats, error) {
@@ -230,9 +267,9 @@ func (idx *Indexer) UpdateScopedStartedAt(ctx context.Context, identityRoot stri
 	// update-startup-visibility): prep-фазы идут одной строкой «preparing»
 	// (деталь сменяется перезаписью), окно между баннером и первым кадром
 	// счётчиков закрыто.
-	collector := &statsCollector{}
+	collector := newStatsCollector(true)
 	collector.Add(func(s *model.ScanStats) { s.Stage = "preparing: starting" })
-	stopProgress := startProgressReporter("update", collector.Snapshot)
+	stopProgress := startProgressReporter(collector.Snapshot)
 	defer stopProgress()
 	// Дамп профилировщика финализируется на любом выходе пайплайна
 	// (в т.ч. при отмене — записанное остаётся в файле).
@@ -406,6 +443,7 @@ func (idx *Indexer) UpdateScopedStartedAt(ctx context.Context, identityRoot stri
 					continue
 				}
 				if onlyModified && prev != nil && prev.HashSHA256 == file.Hash {
+					collector.Add(func(stats *model.ScanStats) { stats.HashUnchangedFiles++ })
 					continue
 				}
 				saveStart := time.Now()
@@ -453,6 +491,9 @@ errorLoopUpdate:
 
 	workersWG.Wait()
 	processDone := time.Now()
+	// Пул разбора завершён: дальше весь прогон идёт под строкой агрегатора
+	// пост-обработки, возврата к строке «indexing» нет.
+	collector.SetPhase(model.RunPhasePostProcessing)
 
 	// Удалённые файлы = пути из предыдущего индекса, не увиденные источником
 	// (seen заполнен feeder'ом, канал закрыт — набор полный). В list-режиме
@@ -479,10 +520,11 @@ errorLoopUpdate:
 	// мёртвых рёбер нет) — safety-net следующего прогона доведёт до конца.
 	reconcileOK := true
 	if ctx.Err() == nil {
-		// Этап идёт под обычной строкой счётчиков: отдельная стадия-фаза
-		// печатается репортером на собственной строке и разрывает кадры
-		// прогресса. Счётчики этапа пишутся в indexer_errors_*.log.
+		// Этап виден в агрегаторе под-стадией reconcile; счётчики этапа
+		// пишутся в indexer_errors_*.log.
+		endReconcile := collector.Substage("reconcile")
 		_, err := idx.reconcileRelations(ctx, modifiedPaths, newFileIDs, removedPaths)
+		endReconcile()
 		if err != nil {
 			idx.logError("<reconcile>", "Error reconciling relations: %v", err)
 			collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
@@ -493,42 +535,51 @@ errorLoopUpdate:
 	// Batch delete old rows for modified files, keeping the new file IDs.
 	// Должно выполняться ПОСЛЕ workersWG.Wait(), иначе cascade-удаление старых
 	// file rows удаляет spec_configs, на которые ссылаются создаваемые changes.
-	if len(modifiedPaths) > 0 && ctx.Err() == nil && reconcileOK {
-		if err := idx.db.DeleteFilesByPathsExcept(ctx, modifiedPaths, newFileIDs); err != nil {
-			idx.logError("<cleanup>", "Error batch deleting outdated file rows: %v", err)
-			collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
-		}
-	}
-
-	// Batch delete removed files (not seen in walker).
+	// Обе операции удаления — одна под-стадия stale-files.
 	if ctx.Err() == nil && reconcileOK {
+		endStale := collector.Substage("stale-files")
+		if len(modifiedPaths) > 0 {
+			if err := idx.db.DeleteFilesByPathsExcept(ctx, modifiedPaths, newFileIDs); err != nil {
+				idx.logError("<cleanup>", "Error batch deleting outdated file rows: %v", err)
+				collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
+			}
+		}
+
+		// Batch delete removed files (not seen in walker).
 		if err := idx.db.DeleteFilesByPaths(ctx, removedPaths); err != nil {
 			idx.logError("<cleanup>", "Error batch deleting removed files: %v", err)
 			collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
 		}
 		collector.Add(func(stats *model.ScanStats) { stats.FilesDeleted += len(removedPaths) })
+		endStale()
 	}
 
 	if ctx.Err() == nil {
 		// Единый идемпотентный бэкфилл FTS-векторов после фазы обхода
 		// (см. runInitPipeline) — после каскадного удаления старых
 		// поколений файлов, чтобы удалённые строки не попадали в проход.
-		if err := idx.db.BackfillSearchVectors(ctx); err != nil {
-			return nil, fmt.Errorf("failed to backfill search vectors: %w", err)
+		endBackfill := collector.Substage("fts-backfill")
+		backfillErr := idx.db.BackfillSearchVectors(ctx)
+		endBackfill()
+		if backfillErr != nil {
+			return nil, fmt.Errorf("failed to backfill search vectors: %w", backfillErr)
 		}
 		idx.runPostProcessingParallel(ctx, collector, parallel)
 	}
 	// Очистка устаревших линий — после удаления исчезнувших файлов.
+	endCleanup := collector.Substage("cleanup-branches")
 	idx.cleanupStaleBranches(ctx, discoveryCutoff)
+	endCleanup()
 	postProcessDone := time.Now()
-	cleanupDone := time.Now()
 
 	stats := collector.Snapshot()
-	// Тайминги подготовительного окна: четыре значения суммарно покрывают
+	// Тайминги подготовительного окна: пять значений суммарно покрывают
 	// всё от старта прогона до первого кадра счётчиков (PrepMiscMs — от
 	// внешней точки отсчёта cmd, включая работу схемы БД).
 	stats.PrepMiscMs = prepMiscDone.Sub(prepStartedAt).Milliseconds()
 	stats.DiscoveryMs = discoveryDone.Sub(discoveryStart).Milliseconds()
+	// Окно канонизации --files и backfill rel_path — между discovery и safety-net.
+	stats.PrepPathsMs = safetyNetStart.Sub(discoveryDone).Milliseconds()
 	stats.SafetyNetMs = safetyNetDone.Sub(safetyNetStart).Milliseconds()
 	stats.StateLoadMs = stateLoadDone.Sub(stateLoadStart).Milliseconds()
 	// WalkSaveMs — только фаза walk+save, без подготовительных фаз
@@ -536,29 +587,7 @@ errorLoopUpdate:
 	stats.WalkSaveMs = walkSaveDone.Sub(walkStart).Milliseconds()
 	stats.ProcessMs = processDone.Sub(walkSaveDone).Milliseconds()
 	stats.PostProcessMs = postProcessDone.Sub(processDone).Milliseconds()
-	stats.CleanupMs = cleanupDone.Sub(postProcessDone).Milliseconds()
-	status := "completed"
-	if stats.Errors > 0 {
-		status = "completed_with_errors"
-	}
-	// При отмене контекста используем свежий контекст для финализации scan_run,
-	// чтобы записать статус даже после Ctrl+C.
-	finalizeCtx := ctx
-	if ctx.Err() != nil {
-		var cancel context.CancelFunc
-		finalizeCtx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		status = "canceled"
-	}
-	if err := idx.db.UpdateScanRun(finalizeCtx, scanRunID, stats.FilesScanned, stats.FilesIndexed, stats.Errors, stats.EncodingRefined, stats.XMLSkipped, status); err != nil {
-		return nil, fmt.Errorf("failed to finalize scan run: %w", err)
-	}
-	// ANALYZE после успешного update — см. комментарий в runInitPipeline.
-	idx.analyzeAfterRun(ctx, identityRoot)
-	if ctx.Err() != nil {
-		return &stats, ctx.Err()
-	}
-	return &stats, nil
+	return idx.finalizeRun(ctx, identityRoot, collector, scanRunID, &stats, prepStartedAt, postProcessDone)
 }
 
 func (idx *Indexer) Update(rootPath string, onlyModified bool, parallel int) (*model.ScanStats, error) {
@@ -568,7 +597,8 @@ func (idx *Indexer) Update(rootPath string, onlyModified bool, parallel int) (*m
 // fullRebuildCtx — полная пересборка индекса кодовой базы (update --modified=false):
 // усечение таблиц кодовой базы одним TRUNCATE ... CASCADE, удаление LSA-sidecar
 // (модель переобучится с нуля по опустевшему словарю) и делегация в init-пайплайн
-// с меткой прогресса "rebuild". Таблицы анализаторов (rti_*/trc_*), история
+// (строка обхода — «indexing», режим виден в баннере «Full rebuild: …»).
+// Таблицы анализаторов (rti_*/trc_*), история
 // scan_runs и schema_migrations не затрагиваются. Прерванная пересборка
 // возобновляется повторным запуском --modified=false (полный рестарт):
 // инкрементальный run восстанавливает сущности файлов, но не relations-граф
@@ -583,7 +613,7 @@ func (idx *Indexer) fullRebuildCtx(ctx context.Context, rootPath string, paralle
 	}
 	fmt.Printf("Full rebuild: reset %d codebase tables (RTI/TRC sessions and scan history kept)\n", reset)
 	idx.removeLSASidecars()
-	stats, err := idx.runInitPipeline(ctx, rootPath, parallel, "rebuild", prepStartedAt)
+	stats, err := idx.runInitPipeline(ctx, rootPath, parallel, prepStartedAt)
 	if ctx.Err() != nil {
 		fmt.Fprint(os.Stderr, "\nRebuild interrupted. Run 'codebase update --modified=false' again to finish the rebuild (incremental update does not restore relations).\n")
 	}
@@ -608,8 +638,15 @@ func (idx *Indexer) runPostProcessingParallel(ctx context.Context, collector *st
 	// Пакетный резолв include-директив — первым (до PAS/SQL-calls):
 	// к этому моменту все файлы прогона в files, include-граф готов для
 	// любых последующих потребителей (change batch-include-resolution).
-	idx.postProcessIncludeDirectives(ctx, collector)
+	func() {
+		defer collector.Substage("include-directives")()
+		idx.postProcessIncludeDirectives(ctx, collector)
+	}()
 
+	// Под-стадия callback-events охватывает DELETE и резолвер: начало — здесь,
+	// конец — в горутине резолвера (дизайн D3 change progress-phase-sectioning):
+	// горутина завершается своим резолвером, а не ожиданием соседних.
+	endCallbacks := collector.Substage("callback-events")
 	if err := idx.db.DeleteSubscribesToEventRelations(ctx); err != nil {
 		idx.logError("<post-processing>", "Error deleting subscribes_to_event relations: %v", err)
 		collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
@@ -619,45 +656,56 @@ func (idx *Indexer) runPostProcessingParallel(ctx context.Context, collector *st
 	wg.Add(7)
 	go func() {
 		defer wg.Done()
+		defer collector.Substage("pas-references")()
 		idx.postProcessPASPending(ctx, collector)
 	}()
 	go func() {
 		defer wg.Done()
+		defer collector.Substage("sql-calls")()
 		idx.postProcessSQLProcedureCallRelations(ctx, collector, parallel)
 	}()
 	go func() {
 		defer wg.Done()
+		defer endCallbacks()
 		idx.postProcessCallbackEventRelations(ctx, collector)
 	}()
 	go func() {
 		defer wg.Done()
+		defer collector.Substage("retcodes")()
 		idx.postProcessRetCodeConstants(ctx, collector)
 	}()
 	go func() {
 		defer wg.Done()
+		defer collector.Substage("sql-fragments")()
 		idx.postProcessAllFragmentRelations(ctx, collector)
 	}()
 	go func() {
 		defer wg.Done()
+		defer collector.Substage("spec-mentions")()
 		idx.postProcessSpecCodeMentions(ctx, collector)
 	}()
 	go func() {
 		defer wg.Done()
+		defer collector.Substage("spec-deps")()
 		idx.postProcessSpecDependencies(ctx, collector)
 	}()
 	wg.Wait()
 
 	// Профиль продукта запускается после всех spec-постпроцессоров,
 	// т.к. CrossRefStyle зависит от depends_on_capability relations.
-	idx.postProcessSpecProductProfiles(ctx, collector)
+	func() {
+		defer collector.Substage("spec-profiles")()
+		idx.postProcessSpecProductProfiles(ctx, collector)
+	}()
 
 	// LSA-обучение запускается после всех spec-постпроцессоров,
 	// т.к. зависит от финального состояния spec_capabilities.
-	// (postProcessSpecLSA выставляет собственные стадии spec-lsa: ...)
+	// Под-стадию spec-lsa открывает и закрывает сама postProcessSpecLSA —
+	// до всех ранних выходов, чтобы исход решения попал в деталь и отчёт.
 	idx.postProcessSpecLSA(ctx, collector)
 
 	// LSA корпуса описаний — отдельная модель (desc_lsa_model.bin),
 	// зависит от финального состояния sql_procedures/api_contracts.
-	// (postProcessDescLSA выставляет собственные стадии desc-lsa: ...)
+	// Под-стадию desc-lsa открывает и закрывает сама postProcessDescLSA.
 	idx.postProcessDescLSA(ctx, collector)
 }
