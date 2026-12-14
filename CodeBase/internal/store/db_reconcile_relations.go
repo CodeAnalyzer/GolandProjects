@@ -250,27 +250,90 @@ func (b reconcileEntityBinding) buildRelationEntityDelete(side string) string {
 	return fmt.Sprintf("DELETE FROM relations r USING %s WHERE r.%s = $2 AND %s AND %s", using, typeColumn, where, b.fileIDCondition())
 }
 
+// remapIdentityKey — выражение identity-ключа в двух формах: n — над
+// строками предагрегируемой стороны (GROUP BY подзапроса nm), o — над
+// старыми строками (условие соединения). Обе формы фиксированы явно:
+// строковая замена алиаса в одном выражении хрупка к будущим ключам
+// (например, со строковыми литералами, содержащими «n.»).
+type remapIdentityKey struct {
+	n string
+	o string
+}
+
 // remapTargetBinding — параметры target remap для межфайловых типов целей.
 type remapTargetBinding struct {
 	targetType string
 	table      string
-	// identityMatch — условие совпадения identity-ключа новой и старой строки
-	// (без алиасов o/n; подставляется в запрос с алиасами old/new).
-	identityMatch string
+	// identityKeys — identity-ключ (имя [+ kind]); задаёт и GROUP BY
+	// предагрегации, и условие соединения (изменения формы identity — с
+	// изменением remapTargetBindings).
+	identityKeys []remapIdentityKey
 }
 
 var remapTargetBindings = []remapTargetBinding{
-	{targetType: "sql_procedure", table: "sql_procedures", identityMatch: "LOWER(n.proc_name) = LOWER(o.proc_name)"},
-	{targetType: "sql_table", table: "sql_tables", identityMatch: "LOWER(n.table_name) = LOWER(o.table_name)"},
-	{targetType: "api_contract", table: "api_contracts", identityMatch: "LOWER(n.contract_name) = LOWER(o.contract_name) AND LOWER(n.contract_kind) = LOWER(o.contract_kind)"},
+	{targetType: "sql_procedure", table: "sql_procedures", identityKeys: []remapIdentityKey{{n: "LOWER(n.proc_name)", o: "LOWER(o.proc_name)"}}},
+	{targetType: "sql_table", table: "sql_tables", identityKeys: []remapIdentityKey{{n: "LOWER(n.table_name)", o: "LOWER(o.table_name)"}}},
+	{targetType: "api_contract", table: "api_contracts", identityKeys: []remapIdentityKey{{n: "LOWER(n.contract_name)", o: "LOWER(o.contract_name)"}, {n: "LOWER(n.contract_kind)", o: "LOWER(o.contract_kind)"}}},
+}
+
+// buildRemapQuery строит UPDATE переноса целей для типа цели binding:
+// подзапрос m соединяет строки o старых поколений с предагрегацией nm
+// новых строк по (files.path, identity-ключ), MAX(id) — семантика
+// «последняя строка ключа в пути».
+func (b remapTargetBinding) buildRemapQuery() string {
+	groupCols := make([]string, 0, len(b.identityKeys)+1)
+	selectKeys := make([]string, 0, len(b.identityKeys))
+	joinKeys := make([]string, 0, len(b.identityKeys))
+	for i, key := range b.identityKeys {
+		groupCols = append(groupCols, key.n)
+		selectKeys = append(selectKeys, fmt.Sprintf("%s AS key%d", key.n, i))
+		joinKeys = append(joinKeys, fmt.Sprintf("nm.key%d = %s", i, key.o))
+	}
+	return fmt.Sprintf(`
+		UPDATE relations r
+		SET target_id = m.new_id
+		FROM (
+			SELECT o.id AS old_id, nm.max_id AS new_id
+			FROM %[1]s o
+			JOIN files fo ON fo.id = o.file_id
+			JOIN (
+				-- Предагрегация не ограничена новым поколением:
+				-- serial монотонен, поэтому MAX(id) при том же files.path —
+				-- строка нового поколения, а фильтр new_id <> old_id
+				-- отсекает само-совпадение со старой строкой: сущность
+				-- удалена или переименована — группа содержит только саму
+				-- старую строку (new_id = old_id), ребро не переносится и
+				-- уходит в deleted_unresolved. Self-match (n = o: тот же
+				-- файл, тот же identity-ключ) гарантирует группу для
+				-- каждой строки o. Одна строка m на old_id: строка
+				-- relations обновляется не более одного раза.
+				SELECT fn.path AS path, %[2]s, MAX(n.id) AS max_id
+				FROM %[1]s n
+				JOIN files fn ON fn.id = n.file_id
+				WHERE fn.path IN (SELECT path FROM files WHERE id = ANY($1))
+				GROUP BY fn.path, %[3]s
+			) nm ON nm.path = fo.path AND %[4]s
+			WHERE o.file_id = ANY($1)
+		) m
+		WHERE r.target_type = $2
+		  AND r.target_id = m.old_id
+		  AND m.new_id <> m.old_id
+	`, b.table, strings.Join(selectKeys, ", "), strings.Join(groupCols, ", "), strings.Join(joinKeys, " AND "))
 }
 
 // RemapRelationTargetsByFileIDs переносит цели рёбер на новые поколения
 // сущностей того же файла по identity-ключу (см. change
-// relations-incremental-consistency, D3): для старого id выбирается max(id)
-// новой строки с тем же files.path и тем же ключом — семантика резолверов
-// FindLatest... внутри одного path. Возвращает счётчики перенесённых рёбер по
-// target_type.
+// relations-incremental-consistency, D3; запрос — change
+// relations-remap-set-based): для старого id выбирается max(id) строки с
+// тем же files.path и тем же ключом — семантика резолверов
+// FindLatest... внутри одного path. Стоимость set-based (change
+// relations-remap-set-based): n-сторона предагрегируется по (path,
+// identity-ключ) — строки таблиц сущностей обоих поколений читаются по
+// одному разу на файл, соединение с o линейно и не зависит от оценок
+// планировщика (наивный join по (file_id, LOWER(name)) планировщик
+// выполняет nested loop'ом с повторным сканом строк файла на каждую
+// строку o — O(T²) на файлах-хабах с тысячами строк таблиц). Возвращает
+// счётчики перенесённых рёбер по target_type.
 func (db *DB) RemapRelationTargetsByFileIDs(ctx context.Context, fileIDs []int64) (map[string]int64, error) {
 	counts := make(map[string]int64)
 	if len(fileIDs) == 0 {
@@ -284,32 +347,7 @@ func (db *DB) RemapRelationTargetsByFileIDs(ctx context.Context, fileIDs []int64
 			if end > len(fileIDs) {
 				end = len(fileIDs)
 			}
-			query := fmt.Sprintf(`
-			UPDATE relations r
-			SET target_id = m.new_id
-			FROM (
-				-- Подзапрос намеренно не ограничен новым поколением:
-				-- serial монотонен, поэтому max(id) при том же files.path —
-				-- строка нового поколения, а фильтр new_id <> old_id
-				-- отсекает само-совпадение со старой строкой (сущность
-				-- удалена или переименована — max возвращает саму старую
-				-- строку, ребро не переносится и уходит в
-				-- deleted_unresolved).
-				SELECT o.id AS old_id,
-				       (SELECT MAX(n.id)
-				          FROM %[1]s n
-				          JOIN files fn ON fn.id = n.file_id
-				         WHERE fn.path = fo.path AND %[2]s) AS new_id
-				FROM %[1]s o
-				JOIN files fo ON fo.id = o.file_id
-				WHERE o.file_id = ANY($1)
-			) m
-			WHERE r.target_type = $2
-			  AND r.target_id = m.old_id
-			  AND m.new_id IS NOT NULL
-			  AND m.new_id <> m.old_id
-		`, binding.table, binding.identityMatch)
-			res, err := db.ExecContext(ctx, query, pq.Array(fileIDs[i:end]), binding.targetType)
+			res, err := db.ExecContext(ctx, binding.buildRemapQuery(), pq.Array(fileIDs[i:end]), binding.targetType)
 			if err != nil {
 				return nil, fmt.Errorf("failed to remap relation targets %s: %w", binding.targetType, err)
 			}

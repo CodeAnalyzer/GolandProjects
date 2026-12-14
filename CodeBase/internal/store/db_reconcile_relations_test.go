@@ -55,8 +55,27 @@ func TestReconcileEntityBindingsCoverRelationEntityTypes(t *testing.T) {
 		if !ok {
 			t.Fatalf("unexpected remap target_type %q", binding.targetType)
 		}
-		if !strings.Contains(binding.identityMatch, column) {
-			t.Fatalf("remap %s identityMatch %q must key on %s", binding.targetType, binding.identityMatch, column)
+		if len(binding.identityKeys) == 0 {
+			t.Fatalf("remap %s identityKeys is empty", binding.targetType)
+		}
+		for _, key := range binding.identityKeys {
+			if !strings.Contains(key.n, column) && !strings.Contains(key.n, "contract_kind") {
+				t.Fatalf("remap %s identityKeys.n %q must key on %s", binding.targetType, key.n, column)
+			}
+			if !strings.Contains(key.o, column) && !strings.Contains(key.o, "contract_kind") {
+				t.Fatalf("remap %s identityKeys.o %q must key on %s", binding.targetType, key.o, column)
+			}
+		}
+		// Ключи задают предагрегацию (GROUP BY над n) и соединение (над o):
+		// оба выражения обязаны присутствовать в запросе.
+		query := binding.buildRemapQuery()
+		for _, key := range binding.identityKeys {
+			if !strings.Contains(query, key.n) {
+				t.Fatalf("remap %s query misses aggregation key %q", binding.targetType, key.n)
+			}
+			if !strings.Contains(query, key.o) {
+				t.Fatalf("remap %s query misses join key %q", binding.targetType, key.o)
+			}
 		}
 	}
 }

@@ -8,14 +8,18 @@ import (
 	"time"
 )
 
-// relationsReconcileResult — счётчики этапа согласования графа связей
-// (change relations-incremental-consistency): purge рёбер по мёртвым
-// источникам, remap межфайловых целей, удаление неустранимых целей.
+// relationsReconcileResult — счётчики и тайминги этапа согласования графа
+// связей (change relations-incremental-consistency; тайминги под-шагов —
+// change relations-remap-set-based): purge рёбер по мёртвым источникам,
+// remap межфайловых целей, удаление неустранимых целей.
 type relationsReconcileResult struct {
 	Purged             map[string]int64 // source_type -> удалено рёбер
 	Remapped           map[string]int64 // target_type -> перенесено целей
 	DeletedUnresolved  map[string]int64 // target_type -> удалено неустранимых
 	OldFileGenerations int              // старых поколений files в этапе
+	PurgeMs            int64            // время под-шага purge
+	RemapMs            int64            // время под-шага remap
+	UnresolvedMs       int64            // время под-шага удаления неустранимых
 	ElapsedMs          int64
 }
 
@@ -44,18 +48,20 @@ func formatReconcileCounters(counts map[string]int64) string {
 	return strings.Join(parts, ", ")
 }
 
-// logReconcileResult пишет счётчики этапа в лог индексатора
-// (indexer_errors_*.log), а не в консоль: печать поверх кадров
+// logReconcileResult пишет счётчики и тайминги под-шагов этапа в лог
+// индексатора (indexer_errors_*.log), а не в консоль: печать поверх кадров
 // прогресс-репортера (\r-спиннер) разрывает строку прогресса. Нулевой прогон
-// сообщает нули (требование «Наблюдаемость согласования»).
+// сообщает нули (требование «Наблюдаемость согласования»); тайминги
+// purge_ms/remap_ms/unresolved_ms локализуют медленный под-шаг без обращения
+// к серверной статистике (change relations-remap-set-based).
 func (idx *Indexer) logReconcileResult(label string, result *relationsReconcileResult) {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s: old_file_generations=%d purged=%d remapped=%d deleted_unresolved=%d elapsed_ms=%d",
+	fmt.Fprintf(&sb, "%s: old_file_generations=%d purged=%d remapped=%d deleted_unresolved=%d elapsed_ms=%d purge_ms=%d remap_ms=%d unresolved_ms=%d",
 		label, result.OldFileGenerations,
 		reconcileCounterTotal(result.Purged),
 		reconcileCounterTotal(result.Remapped),
 		reconcileCounterTotal(result.DeletedUnresolved),
-		result.ElapsedMs)
+		result.ElapsedMs, result.PurgeMs, result.RemapMs, result.UnresolvedMs)
 	if len(result.Purged) > 0 {
 		fmt.Fprintf(&sb, "\n  purge by source_type: %s", formatReconcileCounters(result.Purged))
 	}
@@ -102,13 +108,25 @@ func (idx *Indexer) reconcileRelations(ctx context.Context, modifiedPaths []stri
 		return result, nil
 	}
 
-	if result.Purged, err = idx.db.PurgeRelationSourcesByFileIDs(ctx, oldIDs); err != nil {
+	purgeStart := time.Now()
+	purged, err := idx.db.PurgeRelationSourcesByFileIDs(ctx, oldIDs)
+	result.PurgeMs = time.Since(purgeStart).Milliseconds()
+	result.Purged = purged
+	if err != nil {
 		return result, err
 	}
-	if result.Remapped, err = idx.db.RemapRelationTargetsByFileIDs(ctx, oldIDs); err != nil {
+	remapStart := time.Now()
+	remapped, err := idx.db.RemapRelationTargetsByFileIDs(ctx, oldIDs)
+	result.RemapMs = time.Since(remapStart).Milliseconds()
+	result.Remapped = remapped
+	if err != nil {
 		return result, err
 	}
-	if result.DeletedUnresolved, err = idx.db.DeleteUnresolvedRelationTargets(ctx, oldIDs); err != nil {
+	unresolvedStart := time.Now()
+	unresolved, err := idx.db.DeleteUnresolvedRelationTargets(ctx, oldIDs)
+	result.UnresolvedMs = time.Since(unresolvedStart).Milliseconds()
+	result.DeletedUnresolved = unresolved
+	if err != nil {
 		return result, err
 	}
 	return result, nil
@@ -121,6 +139,7 @@ func (idx *Indexer) reconcileRelations(ctx context.Context, modifiedPaths []stri
 // изменённые). В начале Update находим такие пути и доводим согласование
 // до конца: purge/remap для не-последних поколений + их удаление.
 func (idx *Indexer) reconcileStaleFileGenerations(ctx context.Context, rootPath string) {
+	stageStart := time.Now()
 	keepIDs, oldIDsByPath, err := idx.db.FindDuplicateFileGenerations(ctx, rootPath)
 	if err != nil {
 		idx.logError(rootPath, "Relations safety-net: error finding stale file generations: %v", err)
@@ -137,17 +156,23 @@ func (idx *Indexer) reconcileStaleFileGenerations(ctx context.Context, rootPath 
 		oldIDs = append(oldIDs, ids...)
 	}
 
+	purgeStart := time.Now()
 	purged, err := idx.db.PurgeRelationSourcesByFileIDs(ctx, oldIDs)
+	purgeMs := time.Since(purgeStart).Milliseconds()
 	if err != nil {
 		idx.logError(rootPath, "Relations safety-net: error purging stale generations: %v", err)
 		return
 	}
+	remapStart := time.Now()
 	remapped, err := idx.db.RemapRelationTargetsByFileIDs(ctx, oldIDs)
+	remapMs := time.Since(remapStart).Milliseconds()
 	if err != nil {
 		idx.logError(rootPath, "Relations safety-net: error remapping stale generations: %v", err)
 		return
 	}
+	unresolvedStart := time.Now()
 	unresolved, err := idx.db.DeleteUnresolvedRelationTargets(ctx, oldIDs)
+	unresolvedMs := time.Since(unresolvedStart).Milliseconds()
 	if err != nil {
 		idx.logError(rootPath, "Relations safety-net: error deleting unresolved targets: %v", err)
 		return
@@ -162,6 +187,10 @@ func (idx *Indexer) reconcileStaleFileGenerations(ctx context.Context, rootPath 
 		Remapped:           remapped,
 		DeletedUnresolved:  unresolved,
 		OldFileGenerations: len(oldIDs),
+		PurgeMs:            purgeMs,
+		RemapMs:            remapMs,
+		UnresolvedMs:       unresolvedMs,
+		ElapsedMs:          time.Since(stageStart).Milliseconds(),
 	}
 	idx.errorLogger.Printf("Relations safety-net: stale_paths=%d removed_file_rows=%d", len(paths), len(oldIDs))
 	idx.logReconcileResult("Relations safety-net reconcile", result)

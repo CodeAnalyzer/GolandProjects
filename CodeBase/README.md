@@ -319,8 +319,24 @@ DeleteFilesByPathsExcept / DeleteFilesByPaths (каскад старых сущ�
 пост-обработка (pending-резолвы текущего прогона)
 ```
 
-Счётчики этапа (`Relations reconcile: purged/remapped/deleted_unresolved` с
-разбивкой по типам) пишутся в лог прогона; прогон без изменений сообщает нули.
+Строка этапа в логе прогона (рядом — разбивка по типам):
+
+```
+Relations reconcile: old_file_generations=3 purged=10801 remapped=6017
+deleted_unresolved=0 elapsed_ms=1041 purge_ms=139 remap_ms=868 unresolved_ms=32
+  purge by source_type: query_fragment=3849, sql_procedure=6952
+  remap by target_type: sql_procedure=67, sql_table=5950
+```
+
+Счётчики (`purged`/`remapped`/`deleted_unresolved`) описывают объём работы,
+`purge_ms`/`remap_ms`/`unresolved_ms` — тайминги трёх под-шагов (свой форматтер
+используют и обычный reconcile, и safety-net): медленный под-шаг локализуется по
+логу без обращения к серверной статистике. Прогон без изменений сообщает нули.
+Перенос целей (remap) — set-based запрос: строки сущностей изменённых файлов
+предагрегируются по `(files.path, identity-ключ)`, стоимость линейна числу строк
+изменённых файлов и не зависит от объёма таблицы `relations` (файлы-хабы с
+тысячами `sql_tables`-строк переносятся за единицы секунд).
+
 Safety-net в начале `update` закрывает аварийное окно «reconcile выполнен, но
 старые поколения не удалены» (падение процесса между этапами): пути с
 несколькими поколениями `files` досогласовываются и лишние поколения

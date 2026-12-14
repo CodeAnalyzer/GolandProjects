@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -865,4 +866,212 @@ func relationIdentitySet(t *testing.T, idx *Indexer) map[string]struct{} {
 		t.Fatalf("relations iterate: %v", err)
 	}
 	return result
+}
+
+// newReconcileLogIndexer — как newReconcileIndexer, но errorLogger пишет в
+// буфер: для проверки строки счётчиков и таймингов под-шагов этапа (change
+// relations-remap-set-based, задача 3.3).
+func newReconcileLogIndexer(t *testing.T) (*Indexer, string, *bytes.Buffer) {
+	t.Helper()
+	db := testutil.Open(t)
+	root := t.TempDir()
+	if err := copyTree(filepath.Join("testdata", "reconcile"), root); err != nil {
+		t.Fatalf("copy testdata: %v", err)
+	}
+	var errBuf bytes.Buffer
+	idx := &Indexer{
+		db: db,
+		config: &config.Config{Indexer: config.IndexerConfig{
+			Parallel:        1,
+			BatchSize:       100,
+			IncludePatterns: []string{"*.sql", "*.xml"},
+		}},
+		errorLogger: log.New(&errBuf, "", 0),
+		shared:      newIndexerSharedState(),
+	}
+	return idx, root, &errBuf
+}
+
+// TestReconcile_LogSubstepTimings (change relations-remap-set-based, задача
+// 3.3): строка лога этапа содержит тайминги под-шагов purge_ms/remap_ms/
+// unresolved_ms рядом со счётчиками; нулевой прогон сообщает нулевые
+// счётчики и нулевые тайминги.
+func TestReconcile_LogSubstepTimings(t *testing.T) {
+	idx, root, errBuf := newReconcileLogIndexer(t)
+	initReconcile(t, idx, root)
+
+	writeFile(t, filepath.Join(root, "caller.sql"),
+		"create procedure CallerA\nas\nbegin\n\texec CalleeB\n\texec Helper\n\tselect AccountID from tAccount\nend\n")
+	if _, err := idx.Update(root, true, 1); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	logged := errBuf.String()
+	if !strings.Contains(logged, "Relations reconcile: old_file_generations=1") {
+		t.Fatalf("reconcile log line missing generations: %q", logged)
+	}
+	for _, key := range []string{"elapsed_ms=", "purge_ms=", "remap_ms=", "unresolved_ms="} {
+		if !strings.Contains(logged, key) {
+			t.Fatalf("reconcile log line missing %s: %q", key, logged)
+		}
+	}
+
+	// Нулевой прогон: без изменённых путей счётчики и тайминги под-шагов
+	// нулевые (ранний выход до store-вызовов). elapsed_ms не ассертится
+	// точным нулём: на загруженной машине функция может занять >=1 мс.
+	errBuf.Reset()
+	if _, err := idx.reconcileRelations(context.Background(), nil, nil, nil); err != nil {
+		t.Fatalf("no-op reconcile: %v", err)
+	}
+	noOp := errBuf.String()
+	if !strings.Contains(noOp, "old_file_generations=0 purged=0 remapped=0 deleted_unresolved=0") {
+		t.Fatalf("no-op reconcile counters = %q, want zeros", noOp)
+	}
+	if !strings.Contains(noOp, "purge_ms=0 remap_ms=0 unresolved_ms=0") {
+		t.Fatalf("no-op reconcile sub-step timings = %q, want zeros", noOp)
+	}
+	if !strings.Contains(noOp, "elapsed_ms=") {
+		t.Fatalf("no-op reconcile log = %q, missing elapsed_ms", noOp)
+	}
+}
+
+const hubFixtureLines = 4000
+
+// hubSQLContent — контент хаб-файла: hubLines строк, 5 таблиц × 4 контекста,
+// по одной occurrence-строке на линию (дедуп парсера — по (имя, контекст,
+// line/10); цикл (имя, контекст) = 20 линий гарантирует разные бакеты).
+func hubSQLContent(lines int) string {
+	templates := []string{
+		"insert into %s values (1)",
+		"delete from %s",
+		"update %s set A = 1",
+		"select A from %s",
+	}
+	var hub strings.Builder
+	for i := 0; i < lines; i++ {
+		fmt.Fprintf(&hub, templates[(i/5)%4], fmt.Sprintf("tHub%d", i%5))
+		hub.WriteByte('\n')
+	}
+	return hub.String()
+}
+
+// writeHubFixture (change relations-remap-set-based, задача 3.2): хаб-файл
+// z_hub.sql с тысячами occurrence-строк sql_tables и файл-вызыватель
+// a_caller.sql с 5 фрагментами (select из tHub0..tHub4). Возвращает DB-пути
+// вызывающего и хаба.
+func writeHubFixture(t *testing.T, root string) (callerPath, hubPath string) {
+	t.Helper()
+	writeFile(t, filepath.Join(root, "z_hub.sql"), hubSQLContent(hubFixtureLines))
+
+	var caller strings.Builder
+	caller.WriteString("create procedure HubCaller\nas\nbegin\n")
+	for i := 0; i < 5; i++ {
+		fmt.Fprintf(&caller, "\tselect A from tHub%d\n", i)
+	}
+	caller.WriteString("end\n")
+	writeFile(t, filepath.Join(root, "a_caller.sql"), caller.String())
+
+	return filepath.ToSlash(filepath.Join(root, "a_caller.sql")),
+		filepath.ToSlash(filepath.Join(root, "z_hub.sql"))
+}
+
+// callerHubEdgeCount — число рёбер references_table от фрагментов файла
+// вызывающего к occurrence-строкам таблиц.
+func callerHubEdgeCount(t *testing.T, idx *Indexer, callerPath string) int {
+	t.Helper()
+	var n int
+	if err := idx.db.QueryRow(`
+		SELECT count(*)
+		FROM relations r
+		JOIN query_fragments qf ON qf.id = r.source_id
+		JOIN files fq ON fq.id = qf.file_id
+		WHERE r.source_type = 'query_fragment'
+		  AND r.target_type = 'sql_table'
+		  AND r.relation_type = 'references_table'
+		  AND fq.path = $1
+	`, callerPath).Scan(&n); err != nil {
+		t.Fatalf("count caller hub edges: %v", err)
+	}
+	return n
+}
+
+// TestReconcile_HubFileThousandsOfTableRows (change relations-remap-set-based,
+// задача 3.2): переиндексация хаб-файла с тысячами строк sql_tables — все
+// входящие рёбра неизменённого вызывающего перенесены на строки нового
+// поколения (max id по имени), инвариант целостности сохранён, дублей нет.
+func TestReconcile_HubFileThousandsOfTableRows(t *testing.T) {
+	idx, root := newHubReconcileIndexer(t)
+	callerPath, hubPath := writeHubFixture(t, root)
+	initReconcile(t, idx, root)
+
+	// Хаб-масштаб: тысячи occurrence-строк таблиц в одном файле.
+	var hubRows int
+	if err := idx.db.QueryRow(`
+		SELECT count(*) FROM sql_tables t JOIN files f ON f.id = t.file_id
+		WHERE f.path = $1
+	`, hubPath).Scan(&hubRows); err != nil {
+		t.Fatalf("count hub tables: %v", err)
+	}
+	if hubRows < 2500 {
+		t.Fatalf("hub fixture too small: %d sql_tables rows, want >= 2500", hubRows)
+	}
+
+	if got := callerHubEdgeCount(t, idx, callerPath); got != 5 {
+		t.Fatalf("caller hub edges before = %d, want 5", got)
+	}
+
+	// Переиндексация хаба: дописана строка-комментарий (контент меняется,
+	// состав сущностей тот же).
+	writeFile(t, filepath.Join(root, "z_hub.sql"), hubSQLContent(hubFixtureLines)+"-- hub probe\n")
+	if _, err := idx.Update(root, true, 1); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	assertNoDeadRelations(t, idx)
+	assertSingleGenerationPerPath(t, idx)
+
+	if got := callerHubEdgeCount(t, idx, callerPath); got != 5 {
+		t.Fatalf("caller hub edges after = %d, want 5 (remapped, not lost)", got)
+	}
+
+	// Все 5 рёбер указывают на max(id) occurrence-строку нового поколения
+	// хаба (семантика MAX в set-based remap).
+	var onLatest int
+	if err := idx.db.QueryRow(`
+		SELECT count(*)
+		FROM relations r
+		JOIN query_fragments qf ON qf.id = r.source_id
+		JOIN files fq ON fq.id = qf.file_id
+		JOIN sql_tables t ON t.id = r.target_id
+		JOIN files fh ON fh.id = t.file_id
+		WHERE r.source_type = 'query_fragment'
+		  AND r.target_type = 'sql_table'
+		  AND r.relation_type = 'references_table'
+		  AND fq.path = $1 AND fh.path = $2
+		  AND r.target_id = (
+		      SELECT max(n.id) FROM sql_tables n JOIN files fn ON fn.id = n.file_id
+		      WHERE fn.path = $2 AND lower(n.table_name) = lower(t.table_name))
+	`, callerPath, hubPath).Scan(&onLatest); err != nil {
+		t.Fatalf("count remapped-to-latest edges: %v", err)
+	}
+	if onLatest != 5 {
+		t.Fatalf("caller edges on latest hub occurrence = %d, want 5", onLatest)
+	}
+}
+
+// newHubReconcileIndexer — индексатор для хаб-фикстуры (только *.sql).
+func newHubReconcileIndexer(t *testing.T) (*Indexer, string) {
+	t.Helper()
+	db := testutil.Open(t)
+	idx := &Indexer{
+		db: db,
+		config: &config.Config{Indexer: config.IndexerConfig{
+			Parallel:        1,
+			BatchSize:       100,
+			IncludePatterns: []string{"*.sql"},
+		}},
+		errorLogger: log.New(io.Discard, "", 0),
+		shared:      newIndexerSharedState(),
+	}
+	return idx, t.TempDir()
 }

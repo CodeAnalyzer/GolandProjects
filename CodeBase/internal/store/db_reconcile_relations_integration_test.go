@@ -440,3 +440,51 @@ func TestReconcileIdempotency(t *testing.T) {
 		t.Fatalf("live caller edge after rerun = %d, want 1", got)
 	}
 }
+
+// TestRemapRelationTargets_SelfMatchGoesUnresolved (change
+// relations-remap-set-based, задача 3.4): в модифицированном файле у старого
+// имени нет совпадения в новом поколении — MAX возвращает саму старую строку
+// (new_id = old_id), ребро не переносится и уходит в deleted_unresolved.
+// Явная защита self-match пути при set-based форме запроса.
+func TestRemapRelationTargets_SelfMatchGoesUnresolved(t *testing.T) {
+	f := openReconcileFixture(t)
+	ctx := context.Background()
+
+	oldFile := f.fileID(t, "/src/tables.sql")
+	newFile := f.fileID(t, "/src/tables.sql")
+	oldTable := f.tableID(t, oldFile, "tGone")
+	// Новое поколение определяет другую таблицу: identity-совпадения с
+	// tGone нет, в группе остаётся только сама старая строка.
+	newTable := f.tableID(t, newFile, "tOther")
+
+	liveFile := f.fileID(t, "/src/live.sql")
+	liveProc := f.procedureID(t, liveFile, "LiveProc")
+	f.relation(t, "sql_procedure", liveProc, "sql_table", oldTable, "references_table", 50)
+	f.relation(t, "sql_procedure", liveProc, "sql_table", newTable, "references_table", 51)
+
+	counts, err := f.db.RemapRelationTargetsByFileIDs(ctx, []int64{oldFile})
+	if err != nil {
+		t.Fatalf("RemapRelationTargetsByFileIDs: %v", err)
+	}
+	if got := counts["sql_table"]; got != 0 {
+		t.Fatalf("remap counts = %#v, want no sql_table: self-match (new_id = old_id) must not be remapped", counts)
+	}
+	// Ребро не перенесено и не задублировано: цель всё ещё старая строка.
+	if got := f.relationsExist(t, "target_id=$1 AND relation_type='references_table'", oldTable); got != 1 {
+		t.Fatalf("edges to self-matched old table = %d, want 1", got)
+	}
+
+	unresolved, err := f.db.DeleteUnresolvedRelationTargets(ctx, []int64{oldFile})
+	if err != nil {
+		t.Fatalf("DeleteUnresolvedRelationTargets: %v", err)
+	}
+	if unresolved["sql_table"] != 1 {
+		t.Fatalf("deleted_unresolved counts = %#v, want sql_table=1", unresolved)
+	}
+	if got := f.relationsExist(t, "target_id = $1", oldTable); got != 0 {
+		t.Fatalf("edges to unresolved old table = %d, want 0", got)
+	}
+	if got := f.relationsExist(t, "target_id = $1", newTable); got != 1 {
+		t.Fatalf("edges to new table = %d, want 1 (untouched)", got)
+	}
+}
