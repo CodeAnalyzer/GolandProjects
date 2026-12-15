@@ -157,17 +157,30 @@ func (h *specSemanticHolder) reset() {
 	h.loads = 0
 }
 
+// specGenerationCurrent сообщает, что закэшированное поколение gen ещё
+// актуально. Основной источник — поколение из sidecar-state модели: после
+// публикации нового поколения state указывает на него, тогда как прежнее
+// поколение ещё удерживается в БД как предыдущее и EXISTS-проверка продолжает
+// возвращать true. Fallback на EXISTS-проверку в БД — если state
+// отсутствует/повреждён (legacy-БД без state).
+func specGenerationCurrent(ctx context.Context, db *store.DB, gen string) (bool, error) {
+	if st, err := specfts.LoadLSAState(config.SpecLSAStatePath()); err == nil && st != nil && st.Generation != "" {
+		return st.Generation == gen, nil
+	}
+	return db.HasSpecLSAGeneration(ctx, gen)
+}
+
 // get возвращает модель и эмбеддинги актуального поколения.
 // Семантика ошибок прежняя: модель не обучена — errs.ErrSpecModelNotFound;
 // поколение без эмбеддингов — ошибка.
 func (h *specSemanticHolder) get(ctx context.Context, db *store.DB) (*specfts.LSAModel, []*specEmbeddingRow, error) {
 	// быстрый путь: закэшированное поколение ещё актуально
 	if gen, model, rows := h.snapshot(); model != nil {
-		has, err := db.HasSpecLSAGeneration(ctx, gen)
+		current, err := specGenerationCurrent(ctx, db, gen)
 		if err != nil {
 			return nil, nil, fmt.Errorf("check spec LSA generation: %w", err)
 		}
-		if has {
+		if current {
 			return model, rows, nil
 		}
 	}
@@ -177,11 +190,11 @@ func (h *specSemanticHolder) get(ctx context.Context, db *store.DB) (*specfts.LS
 	defer h.loadMu.Unlock()
 
 	if gen, model, rows := h.snapshot(); model != nil {
-		has, err := db.HasSpecLSAGeneration(ctx, gen)
+		current, err := specGenerationCurrent(ctx, db, gen)
 		if err != nil {
 			return nil, nil, fmt.Errorf("check spec LSA generation: %w", err)
 		}
-		if has {
+		if current {
 			return model, rows, nil
 		}
 	}

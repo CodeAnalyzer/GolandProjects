@@ -3,6 +3,8 @@ package systemsvc
 import (
 	"context"
 	"fmt"
+	"log"
+	"time"
 
 	"github.com/codebase/internal/config"
 	"github.com/codebase/internal/errs"
@@ -19,6 +21,9 @@ type HealthCheck struct {
 type HealthResult struct {
 	Status string        `json:"status"`
 	Checks []HealthCheck `json:"checks"`
+	// LSARetrain — информационный статус фонового переобучения LSA-моделей;
+	// не влияет на Status readiness (design D7).
+	LSARetrain map[string]store.LSARetrainStatusInfo `json:"lsa_retrain,omitempty"`
 }
 
 func ExecuteHealth(db *store.DB) (HealthResult, error) {
@@ -34,6 +39,7 @@ func ExecuteHealth(db *store.DB) (HealthResult, error) {
 	result.Checks = append(result.Checks, HealthCheck{Name: "config", Status: "ok"})
 	result.Checks = append(result.Checks, HealthCheck{Name: "database", Status: "ok"})
 	result.Checks = append(result.Checks, HealthCheck{Name: "schema", Status: "ok"})
+	result.LSARetrain = lsaRetrainStatuses(context.Background(), db)
 
 	hasIndex, err := db.HasCompletedInit(context.Background())
 	if err != nil {
@@ -68,7 +74,49 @@ func ExecuteStats(db *store.DB) (*store.Stats, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errs.ErrStatsFailed, err)
 	}
+	// Статус фонового переобучения читается напрямую из lsa_retrain_jobs на
+	// каждый вызов (read-only, не кэшируется в снапшоте stats).
+	stats.LSARetrain = lsaRetrainStatuses(context.Background(), db)
 	return stats, nil
+}
+
+// lsaRetrainStatuses читает последние задачи фонового переобучения LSA-моделей
+// (spec и desc) напрямую из lsa_retrain_jobs, не изменяя записи: протухший
+// heartbeat показывается как failed на лету (EffectiveStatus/EffectiveError).
+// Ошибка чтения не ломает stats/health — логируется, секция опускается.
+func lsaRetrainStatuses(ctx context.Context, db *store.DB) map[string]store.LSARetrainStatusInfo {
+	latest, err := db.LatestLSARetrainJobs(ctx)
+	if err != nil {
+		log.Printf("systemsvc: read lsa retrain status: %v", err)
+		return nil
+	}
+	now := time.Now()
+	out := make(map[string]store.LSARetrainStatusInfo, 2)
+	for _, model := range []string{store.LSARetrainModelSpec, store.LSARetrainModelDesc} {
+		job := latest[model]
+		info := store.LSARetrainStatusInfo{State: "none"}
+		if job != nil {
+			info.State = job.EffectiveStatus(now)
+			if !job.StartedAt.IsZero() {
+				info.StartedAt = job.StartedAt.Format(time.RFC3339)
+			}
+			switch {
+			case info.State == store.LSARetrainStatusRunning:
+				info.ElapsedMs = now.Sub(job.StartedAt).Milliseconds()
+			case !job.FinishedAt.IsZero():
+				info.ElapsedMs = job.FinishedAt.Sub(job.StartedAt).Milliseconds()
+			default:
+				// Протухшая running-задача (виртуальный failed): длительность
+				// до момента чтения, запись в БД не меняется.
+				info.ElapsedMs = now.Sub(job.StartedAt).Milliseconds()
+			}
+			info.Generation = job.Generation
+			info.Error = job.EffectiveError(now)
+			info.PID = job.PID
+		}
+		out[model] = info
+	}
+	return out
 }
 
 // RefreshStats пересчитывает статистику живым подсчётом и перезаписывает снапшот.

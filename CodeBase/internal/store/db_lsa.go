@@ -110,18 +110,7 @@ func (db *DB) CountSpecCapabilities(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-func (db *DB) PublishSpecLSAGeneration(ctx context.Context, generation string, terms []model.SpecVocabTerm, embeddings []model.SpecEmbedding) error {
-	generation = strings.TrimSpace(generation)
-	if generation == "" {
-		return fmt.Errorf("PublishSpecLSAGeneration: generation must not be empty")
-	}
-
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("PublishSpecLSAGeneration begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
+func publishSpecLSAGenerationTx(ctx context.Context, tx *sql.Tx, generation string, terms []model.SpecVocabTerm, embeddings []model.SpecEmbedding) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM spec_vocab WHERE generation = $1`, generation); err != nil {
 		return fmt.Errorf("PublishSpecLSAGeneration delete vocab: %w", err)
 	}
@@ -161,11 +150,38 @@ func (db *DB) PublishSpecLSAGeneration(ctx context.Context, generation string, t
 	if err := embeddingStmt.Close(); err != nil {
 		return fmt.Errorf("PublishSpecLSAGeneration close embeddings: %w", err)
 	}
+	return nil
+}
+
+func (db *DB) PublishSpecLSAGeneration(ctx context.Context, generation string, terms []model.SpecVocabTerm, embeddings []model.SpecEmbedding) error {
+	generation = strings.TrimSpace(generation)
+	if generation == "" {
+		return fmt.Errorf("PublishSpecLSAGeneration: generation must not be empty")
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("PublishSpecLSAGeneration begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := publishSpecLSAGenerationTx(ctx, tx, generation, terms, embeddings); err != nil {
+		return err
+	}
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("PublishSpecLSAGeneration commit: %w", err)
 	}
 	return nil
+}
+
+// PublishSpecLSAGenerationForJob публикует поколение spec-LSA в транзакции
+// с удержанием строки фоновой задачи (FOR UPDATE): отмена до блокировки
+// запрещает публикацию (claimed=false), отмена после — проигрывает публикации.
+func (db *DB) PublishSpecLSAGenerationForJob(ctx context.Context, jobID int64, generation string, terms []model.SpecVocabTerm, embeddings []model.SpecEmbedding) (bool, error) {
+	return db.publishLSAGenerationForJob(ctx, jobID, generation, func(tx *sql.Tx) error {
+		return publishSpecLSAGenerationTx(ctx, tx, generation, terms, embeddings)
+	})
 }
 
 func (db *DB) HasSpecLSAGeneration(ctx context.Context, generation string) (bool, error) {
@@ -211,21 +227,7 @@ func (db *DB) DeleteSpecLSAGenerationsExcept(ctx context.Context, current, previ
 	return nil
 }
 
-// PublishDescLSAGeneration транзакционно публикует поколение desc-LSA
-// (корпус описаний процедур и контрактов): удаление поколения + вставка
-// vocab/embeddings атомарны.
-func (db *DB) PublishDescLSAGeneration(ctx context.Context, generation string, terms []model.SpecVocabTerm, embeddings []model.DescEmbedding) error {
-	generation = strings.TrimSpace(generation)
-	if generation == "" {
-		return fmt.Errorf("PublishDescLSAGeneration: generation must not be empty")
-	}
-
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("PublishDescLSAGeneration begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
+func publishDescLSAGenerationTx(ctx context.Context, tx *sql.Tx, generation string, terms []model.SpecVocabTerm, embeddings []model.DescEmbedding) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM desc_vocab WHERE generation = $1`, generation); err != nil {
 		return fmt.Errorf("PublishDescLSAGeneration delete vocab: %w", err)
 	}
@@ -265,11 +267,40 @@ func (db *DB) PublishDescLSAGeneration(ctx context.Context, generation string, t
 	if err := embeddingStmt.Close(); err != nil {
 		return fmt.Errorf("PublishDescLSAGeneration close embeddings: %w", err)
 	}
+	return nil
+}
+
+// PublishDescLSAGeneration транзакционно публикует поколение desc-LSA
+// (корпус описаний процедур и контрактов): удаление поколения + вставка
+// vocab/embeddings атомарны.
+func (db *DB) PublishDescLSAGeneration(ctx context.Context, generation string, terms []model.SpecVocabTerm, embeddings []model.DescEmbedding) error {
+	generation = strings.TrimSpace(generation)
+	if generation == "" {
+		return fmt.Errorf("PublishDescLSAGeneration: generation must not be empty")
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("PublishDescLSAGeneration begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := publishDescLSAGenerationTx(ctx, tx, generation, terms, embeddings); err != nil {
+		return err
+	}
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("PublishDescLSAGeneration commit: %w", err)
 	}
 	return nil
+}
+
+// PublishDescLSAGenerationForJob публикует поколение desc-LSA в транзакции
+// с удержанием строки фоновой задачи (FOR UPDATE): см. PublishSpecLSAGenerationForJob.
+func (db *DB) PublishDescLSAGenerationForJob(ctx context.Context, jobID int64, generation string, terms []model.SpecVocabTerm, embeddings []model.DescEmbedding) (bool, error) {
+	return db.publishLSAGenerationForJob(ctx, jobID, generation, func(tx *sql.Tx) error {
+		return publishDescLSAGenerationTx(ctx, tx, generation, terms, embeddings)
+	})
 }
 
 // HasDescLSAGeneration проверяет наличие опубликованных эмбеддингов поколения.

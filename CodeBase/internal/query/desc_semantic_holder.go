@@ -62,17 +62,30 @@ func (h *descSemanticHolder) reset() {
 	h.loads = 0
 }
 
+// descGenerationCurrent сообщает, что закэшированное поколение gen ещё
+// актуально. Основной источник — поколение из sidecar-state модели: после
+// публикации нового поколения state указывает на него, тогда как прежнее
+// поколение ещё удерживается в БД как предыдущее и EXISTS-проверка продолжает
+// возвращать true. Fallback на EXISTS-проверку в БД — если state
+// отсутствует/повреждён (legacy-БД без state).
+func descGenerationCurrent(ctx context.Context, q *Query, gen string) (bool, error) {
+	if st, err := specfts.LoadLSAState(config.DescLSAStatePath()); err == nil && st != nil && st.Generation != "" {
+		return st.Generation == gen, nil
+	}
+	return q.db.HasDescLSAGeneration(ctx, gen)
+}
+
 // get возвращает модель и эмбеддинги актуального поколения.
 // Модель не обучена (файл отсутствует / поколение без эмбеддингов) —
 // (nil, nil, nil): graceful exact-only.
 func (h *descSemanticHolder) get(ctx context.Context, q *Query) (*specfts.LSAModel, []*descEmbeddingRow, error) {
 	// быстрый путь: закэшированное поколение ещё актуально
 	if gen, model, rows := h.snapshot(); model != nil {
-		has, err := q.db.HasDescLSAGeneration(ctx, gen)
+		current, err := descGenerationCurrent(ctx, q, gen)
 		if err != nil {
 			return nil, nil, fmt.Errorf("check desc LSA generation: %w", err)
 		}
-		if has {
+		if current {
 			return model, rows, nil
 		}
 	}
@@ -82,11 +95,11 @@ func (h *descSemanticHolder) get(ctx context.Context, q *Query) (*specfts.LSAMod
 	defer h.loadMu.Unlock()
 
 	if gen, model, rows := h.snapshot(); model != nil {
-		has, err := q.db.HasDescLSAGeneration(ctx, gen)
+		current, err := descGenerationCurrent(ctx, q, gen)
 		if err != nil {
 			return nil, nil, fmt.Errorf("check desc LSA generation: %w", err)
 		}
-		if has {
+		if current {
 			return model, rows, nil
 		}
 	}

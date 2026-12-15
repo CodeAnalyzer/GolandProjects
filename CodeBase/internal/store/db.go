@@ -98,6 +98,10 @@ type Stats struct {
 	LastScanStatus          string
 	LastScanEncodingRefined int // метрика последнего прогона (scan_runs.encoding_refined)
 	LastScanXMLSkipped      int // метрика последнего прогона (scan_runs.xml_skipped)
+	// LSARetrain — статус фонового переобучения LSA-моделей (spec/desc).
+	// Заполняется systemsvc напрямую из lsa_retrain_jobs (read-only, не из
+	// снапшота); в снапшоте stats не хранится.
+	LSARetrain map[string]LSARetrainStatusInfo `json:"lsa_retrain,omitempty"`
 }
 
 // dsnValueEscaper экранирует спецсимволы внутри закавыченного DSN-значения.

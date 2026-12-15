@@ -12,11 +12,14 @@ import (
 
 	"github.com/codebase/internal/config"
 	"github.com/codebase/internal/specfts"
+	"github.com/codebase/internal/store"
 )
 
-// TestPostProcessDescLSA_TrainPublishIdempotent: обучение desc-модели,
-// публикация поколения, идемпотентный повторный прогон; spec-модель не тронута.
-func TestPostProcessDescLSA_TrainPublishIdempotent(t *testing.T) {
+// TestPostProcessDescLSA_EnqueueRunPublishIdempotent: оценка в пост-обработке
+// ставит фоновую задачу без синхронного обучения; обработчик фоновой задачи
+// обучает desc-модель, публикует поколение и сбрасывает долг; повторный
+// прогон идемпотентен; spec-модель не тронута.
+func TestPostProcessDescLSA_EnqueueRunPublishIdempotent(t *testing.T) {
 	idx, root := newTestIndexer(t)
 	ctx := context.Background()
 
@@ -89,18 +92,76 @@ func TestPostProcessDescLSA_TrainPublishIdempotent(t *testing.T) {
 		}
 	})
 
+	var spawnedJobID int64
+	spawned := 0
+	idx.spawnLSARetrain = func(model string, jobID int64) error {
+		spawned++
+		spawnedJobID = jobID
+		return nil
+	}
+
 	collector := &statsCollector{}
 	idx.postProcessDescLSA(ctx, collector)
 
-	// Модель обучена: generation опубликован для обоих типов сущностей
+	// Оценка выполнена, обучение синхронно не идёт: модель ещё не создана,
+	// поставлена фоновая задача с RetryFingerprint в state.
+	if got := substageTimingOf(t, collector.SubstageTimings(), "desc-lsa").Note; got != "enqueued" {
+		t.Fatalf("desc-lsa note after enqueue = %q, want enqueued", got)
+	}
+	// Нулевой коллектор — режим init/rebuild: под-стадия desc-lsa закрыта (k=1
+	// из 13 канонических для этого режима).
+	if got := collector.Snapshot(); got.PostDone != 1 || got.PostTotal != 13 {
+		t.Fatalf("desc-lsa done/total = %d/%d, want 1/13", got.PostDone, got.PostTotal)
+	}
+	if spawned != 1 || spawnedJobID == 0 {
+		t.Fatalf("spawned=%d jobID=%d, want 1 and >0", spawned, spawnedJobID)
+	}
 	modelPath := config.DescLSAModelPath()
 	statePath := config.DescLSAStatePath()
+	if _, err := os.Stat(modelPath); err == nil {
+		t.Fatal("desc LSA model не должен создаваться в пост-обработке (обучение фоновое)")
+	}
+	stateBefore, err := specfts.LoadLSAState(statePath)
+	if err != nil {
+		t.Fatalf("load state before run: %v", err)
+	}
+	if stateBefore == nil || stateBefore.RetryFingerprint == "" {
+		t.Fatalf("state before run = %+v, want RetryFingerprint", stateBefore)
+	}
+	job, err := idx.db.ActiveLSARetrainJob(ctx, store.LSARetrainModelDesc)
+	if err != nil || job == nil {
+		t.Fatalf("active desc job: job=%v err=%v", job, err)
+	}
+	if job.ID != spawnedJobID || job.Status != store.LSARetrainStatusRunning {
+		t.Fatalf("active job = %+v, want id=%d running", job, spawnedJobID)
+	}
+
+	// Обработчик задачи (как в процессе lsa-retrain): обучение + публикация + лог.
+	var logBuf strings.Builder
+	if err := RunLSARetrainJob(ctx, idx.db, config.Get(), spawnedJobID, &logBuf); err != nil {
+		t.Fatalf("RunLSARetrainJob: %v", err)
+	}
+	logText := logBuf.String()
+	for _, want := range []string{"step corpus:", "step vocab:", "step tfidf:", "dense=", "step svd:", "step embeddings:", "step publish:", "summary:", "peak heap=", "result=completed"} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("lsa-retrain log missing %q:\n%s", want, logText)
+		}
+	}
+	jobDone, err := idx.db.GetLSARetrainJob(ctx, spawnedJobID)
+	if err != nil || jobDone == nil {
+		t.Fatalf("get job after run: job=%v err=%v", jobDone, err)
+	}
+	if jobDone.Status != store.LSARetrainStatusCompleted || jobDone.Generation == "" || jobDone.FinishedAt.IsZero() {
+		t.Fatalf("job after run = %+v, want completed with generation", jobDone)
+	}
+
 	state, err := specfts.LoadLSAState(statePath)
 	if err != nil {
 		t.Fatalf("load state: %v", err)
 	}
-	if state == nil || state.Generation == "" {
-		t.Fatal("desc LSA state не создан после обучения")
+	if state == nil || state.Generation == "" || state.Generation != jobDone.Generation ||
+		state.RetryFingerprint != "" || state.Pending != 0 {
+		t.Fatalf("state after publish = %+v, want generation=%s cleaned debt", state, jobDone.Generation)
 	}
 	if _, err := os.Stat(modelPath); err != nil {
 		t.Fatalf("model file missing: %v", err)
@@ -115,18 +176,9 @@ func TestPostProcessDescLSA_TrainPublishIdempotent(t *testing.T) {
 	if procEmb != 3 || contractEmb != 2 {
 		t.Fatalf("embeddings proc=%d contract=%d, want 3/2", procEmb, contractEmb)
 	}
-	// Исход решения — в заметке отчёта: модель обучена и опубликована
-	// (change progress-phase-sectioning, дизайн D7).
-	if got := substageTimingOf(t, collector.SubstageTimings(), "desc-lsa").Note; got != "retrained" {
-		t.Fatalf("desc-lsa note after training = %q, want retrained", got)
-	}
-	// Нулевой коллектор — режим init/rebuild: под-стадия desc-lsa закрыта (k=1
-	// из 13 канонических для этого режима).
-	if got := collector.Snapshot(); got.PostDone != 1 || got.PostTotal != 13 {
-		t.Fatalf("desc-lsa done/total = %d/%d, want 1/13", got.PostDone, got.PostTotal)
-	}
 
 	// Идемпотентность: повторный прогон не переобучает (TrainedAt не меняется)
+	// и не создаёт новую фоновую задачу.
 	time.Sleep(10 * time.Millisecond)
 	collector2 := &statsCollector{}
 	idx.postProcessDescLSA(ctx, collector2)
@@ -137,9 +189,11 @@ func TestPostProcessDescLSA_TrainPublishIdempotent(t *testing.T) {
 	if state2 == nil || !state2.TrainedAt.Equal(state.TrainedAt) {
 		t.Fatalf("повторный прогон переобучил модель: %v vs %v", state2.TrainedAt, state.TrainedAt)
 	}
-	// Идемпотентный пропуск отмечен заметкой, а не шагом обучения.
 	if got := substageTimingOf(t, collector2.SubstageTimings(), "desc-lsa").Note; got != "skipped: corpus unchanged" {
 		t.Fatalf("desc-lsa note after idempotent run = %q, want skipped: corpus unchanged", got)
+	}
+	if spawned != 1 {
+		t.Fatalf("spawned after idempotent run = %d, want 1", spawned)
 	}
 
 	// Spec-модель не затронута

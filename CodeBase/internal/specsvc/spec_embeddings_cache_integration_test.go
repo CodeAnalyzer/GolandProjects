@@ -372,3 +372,58 @@ func TestSpecSemanticCache_GenerationInvalidation(t *testing.T) {
 		t.Fatal("ожидается ошибка отсутствия эмбеддингов поколения")
 	}
 }
+
+// cacheTestWriteState пишет sidecar-state модели (указатель активного
+// поколения) рядом с моделью.
+func cacheTestWriteState(t *testing.T, generation string) {
+	t.Helper()
+	if err := specfts.SaveLSAState(config.SpecLSAStatePath(), &specfts.LSAState{
+		Fingerprint: generation,
+		Generation:  generation,
+	}); err != nil {
+		t.Fatalf("SaveLSAState: %v", err)
+	}
+}
+
+// Публикация нового поколения при сохранении предыдущего: G1 ещё есть в БД
+// (удерживается как предыдущее), но sidecar-state указывает на G2 — holder
+// переключается на G2 без перезапуска процесса.
+func TestSpecSemanticCache_NewGenerationSwitch(t *testing.T) {
+	db, fileID := cacheTestSetupEnv(t, "spec-cache-gen-g1")
+	ctx := context.Background()
+	capA := cacheTestInsertCapability(t, db, fileID, "cap-g1")
+	capB := cacheTestInsertCapability(t, db, fileID, "cap-g2")
+	cacheTestPublishEmbeddings(t, db, "spec-cache-gen-g1",
+		model.SpecEmbedding{SpecID: capA, EmbedLevel: "spec", EmbedText: "арест счёта", Embedding: []float64{1}, EmbedMethod: "tfidf-lsa", EmbedDim: 1},
+	)
+	cacheTestWriteState(t, "spec-cache-gen-g1")
+
+	if _, err := ExecuteSpecSearch(ctx, db, "арест", "", "", "semantic", 10); err != nil {
+		t.Fatalf("first search: %v", err)
+	}
+	if specSemanticCache.loadCount() != 1 {
+		t.Fatalf("loads = %d, want 1", specSemanticCache.loadCount())
+	}
+
+	// Новое поколение G2: модель на диске и state указывают на G2, G1
+	// остаётся в БД как предыдущее (EXISTS-проверка для G1 всё ещё true).
+	cacheTestWriteModel(t, config.SpecLSAModelPath(), "spec-cache-gen-g2")
+	cacheTestPublishEmbeddings(t, db, "spec-cache-gen-g2",
+		model.SpecEmbedding{SpecID: capB, EmbedLevel: "spec", EmbedText: "блокировка взысканием", Embedding: []float64{1}, EmbedMethod: "tfidf-lsa", EmbedDim: 1},
+	)
+	cacheTestWriteState(t, "spec-cache-gen-g2")
+	if has, err := db.HasSpecLSAGeneration(ctx, "spec-cache-gen-g1"); err != nil || !has {
+		t.Fatalf("previous generation must remain in DB: has=%v err=%v", has, err)
+	}
+
+	if _, err := ExecuteSpecSearch(ctx, db, "арест", "", "", "semantic", 10); err != nil {
+		t.Fatalf("search after new generation: %v", err)
+	}
+	if specSemanticCache.loadCount() != 2 {
+		t.Fatalf("loads = %d, want 2 (переключение на G2)", specSemanticCache.loadCount())
+	}
+	gen, _, _ := specSemanticCache.snapshot()
+	if gen != "spec-cache-gen-g2" {
+		t.Fatalf("cached generation = %q, want spec-cache-gen-g2", gen)
+	}
+}

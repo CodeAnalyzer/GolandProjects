@@ -20,11 +20,12 @@ type healthCheck struct {
 }
 
 type healthResponse struct {
-	Success       bool          `json:"success"`
-	FormatVersion string        `json:"format_version"`
-	Command       string        `json:"command"`
-	Status        string        `json:"status"`
-	Checks        []healthCheck `json:"checks"`
+	Success       bool                                  `json:"success"`
+	FormatVersion string                                `json:"format_version"`
+	Command       string                                `json:"command"`
+	Status        string                                `json:"status"`
+	Checks        []healthCheck                         `json:"checks"`
+	LSARetrain    map[string]store.LSARetrainStatusInfo `json:"lsa_retrain,omitempty"`
 }
 
 type healthErrorResponse struct {
@@ -56,6 +57,10 @@ var healthCmd = &cobra.Command{
 			}
 			fmt.Printf("\n")
 		}
+		if len(response.LSARetrain) > 0 {
+			fmt.Printf("\n")
+			printLSARetrainStatuses(response.LSARetrain)
+		}
 		return nil
 	},
 }
@@ -86,6 +91,7 @@ func executeHealth(ctx context.Context) (healthResponse, error) {
 		Command:       "health",
 		Status:        result.Status,
 		Checks:        make([]healthCheck, 0, len(result.Checks)),
+		LSARetrain:    result.LSARetrain,
 	}
 	for _, check := range result.Checks {
 		response.Checks = append(response.Checks, healthCheck{

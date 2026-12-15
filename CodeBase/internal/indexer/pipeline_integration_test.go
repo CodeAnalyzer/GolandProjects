@@ -282,32 +282,12 @@ func TestUpdateDeletesSpecBeforeLSAPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	oldConfigFile := config.GetConfigFile()
-	oldCfg := config.Get()
-	var oldCfgCopy config.Config
-	if oldCfg != nil {
-		oldCfgCopy = *oldCfg
+	enableSpecLSATestConfig(t, root, 1, 0)
+	var spawned []spawnedRetrain
+	idx.spawnLSARetrain = func(model string, jobID int64) error {
+		spawned = append(spawned, spawnedRetrain{model: model, jobID: jobID})
+		return nil
 	}
-	config.CreateDefault(root)
-	cfg := config.Get()
-	cfg.Spec.LSAEnabled = true
-	cfg.Spec.LSAMinCorpus = 1
-	cfg.Spec.LSAMinDF = 1
-	cfg.Spec.LSAMaxDF = 1
-	cfg.Spec.LSAK = 1
-	threshold := 0
-	cfg.Spec.LSARetrainThreshold = &threshold
-	config.SetConfigFile(filepath.Join(root, "codebase.toml"))
-	t.Cleanup(func() {
-		config.SetConfigFile(oldConfigFile)
-		if current := config.Get(); current != nil {
-			if oldCfg != nil {
-				*current = oldCfgCopy
-			} else {
-				current.Spec.LSAEnabled = false
-			}
-		}
-	})
 
 	if _, err := idx.Init(root, 1); err != nil {
 		t.Fatalf("Init: %v", err)
@@ -341,9 +321,30 @@ func TestUpdateDeletesSpecBeforeLSAPublication(t *testing.T) {
 		t.Fatal("deleted capability remains after update")
 	}
 
+	// Обучение теперь фоновое (change lsa-retrain-off-critical-path): update
+	// поставил задачу по актуальному корпусу, публикацию доводит обработчик фона.
+	ctx := context.Background()
+	active, err := idx.db.ActiveLSARetrainJob(ctx, store.LSARetrainModelSpec)
+	if err != nil || active == nil {
+		t.Fatalf("active retrain job after update = %+v, err=%v", active, err)
+	}
+	if len(spawned) < 2 || spawned[len(spawned)-1].jobID != active.ID {
+		t.Fatalf("spawned retrain jobs = %+v, want init + update job %d", spawned, active.ID)
+	}
+	if err := RunLSARetrainJob(ctx, idx.db, config.Get(), active.ID, io.Discard); err != nil {
+		t.Fatalf("RunLSARetrainJob: %v", err)
+	}
+	job, err := idx.db.GetLSARetrainJob(ctx, active.ID)
+	if err != nil || job == nil || job.Status != store.LSARetrainStatusCompleted {
+		t.Fatalf("job after publish = %+v, err=%v", job, err)
+	}
+
 	model, err := specfts.LoadLSAModel(config.SpecLSAModelPath())
 	if err != nil {
 		t.Fatalf("load published model: %v", err)
+	}
+	if model.Generation != active.Fingerprint {
+		t.Fatalf("published generation = %q, want fingerprint %q", model.Generation, active.Fingerprint)
 	}
 	var embeddingCount int
 	if err := idx.db.QueryRow(`SELECT count(*) FROM spec_embeddings WHERE generation = $1`, model.Generation).Scan(&embeddingCount); err != nil {

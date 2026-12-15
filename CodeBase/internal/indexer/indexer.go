@@ -51,6 +51,9 @@ type Indexer struct {
 	// [logging] per_file_profile_enabled, записи добавляет processFileCtx
 	// корневого индексера (клоны его не трогают).
 	profile *fileProfileCollector
+	// spawnLSARetrain — точка подмены запуска отсоединённого процесса
+	// lsa-retrain в тестах; nil = реальный spawnLSARetrainProcess.
+	spawnLSARetrain func(model string, jobID int64) error
 }
 
 // indexerSharedState — состояние, разделяемое между корневым Indexer и его
@@ -352,7 +355,7 @@ func (c *statsCollector) SubstageDetail(id model.SubstageID, detail string) {
 }
 
 // SubstageNote задаёт заметку под-стадии для финального отчёта (исход
-// решения LSA: retrained / skipped / deferred / failed).
+// решения LSA: enqueued / already-running / skipped / deferred / failed).
 func (c *statsCollector) SubstageNote(id model.SubstageID, note string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

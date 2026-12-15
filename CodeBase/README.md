@@ -65,6 +65,7 @@
 - **DiasoftSystemInfo** (`codebase dsinfo`): парсер CSV-выгрузок DiasoftSystemInfo (детект по содержимому, WIN-1251, имя файла не канонично) — манифест продуктов Digital Q с нормализацией (`product_name`/`branch_key`/`hotfix_name`), клиентские модули (BPL/EXE → пакеты/хотфиксы) и полная таблица объектов БД (объект → модуль/пакет/state, ~62k строк) — основа точного резолва «процедура → пакет»; профили идемпотентны по SHA-256, активный профиль — singleton в БД; команды parse/list/show/delete/use (CLI и MCP)
 - **Кодировки**: детекция по содержимому для single-byte legacy-форматов (SQL, H, TPR, PAS, INC, JS, SMF, DFM, RPT) — CP866/WIN1251/UTF8: валидный/«почти валидный» UTF-8 определяется первым, иначе счёт маркерных диапазонов (включая артефакт-набор mojibake CP1251-кириллицы); карта расширений служит prior (ASCII-файлы и ничья счёта → prior). Детектированная кодировка сохраняется в `files.encoding`, число перекодировок печатается в сводке прогона (`Encoding refined: N`). `.t01` читается в CP866 по карте (генерируемые копии); MD — авто-детекция (UTF-8 приоритет, CP1251 fallback); XML — по declaration/валидности UTF-8; YAML — UTF-8
 - **Видимость прогона `init`/`update`**: прогресс по фазам `preparing` → `indexing` → `post-processing` → `finalizing`, агрегатор под-стадий пост-обработки, отчёт `Stage timings` с `Total`/`Unaccounted`; опциональный per-file профиль индексации (`--profile-out`). Подробности — раздел «Вывод прогона init/update»
+- **Фоновое переобучение LSA**: `init`/`update` выполняют оценку и ставят фоновую задачу (`lsa_retrain_jobs`), обучение и публикация поколения идут в отсоединённом процессе `lsa-retrain`, переживающем закрытие консоли; статус виден в `stats`/`health` (секция `lsa_retrain`), лог — `lsa_retrain_*.log` рядом с binary. Подробности — «Фоновое переобучение LSA-моделей (spec/desc)»
 
 ## Требования
 
@@ -253,7 +254,7 @@ codebase update
 codebase update --modified=false
 ```
 
-`--modified=false` выполняет полную пересборку индекса кодовой базы: TRUNCATE таблиц кодовой базы → штатный init-пайплайн (walk без pre-filter → парсинг → batch insert → постобработка → пересчёт LSA). RTI/TRC-сессии, история `scan_runs` и `schema_migrations` сохраняются; LSA-sidecar файлы удаляются и модель переобучается. Прогресс выводится в общем формате фаз (см. «Вывод прогона init/update»); отличие от инкрементального прогона — строка `Full rebuild: reset N codebase tables` и набор под-стадий пост-обработки как у `init` (без `reconcile` и `stale-files`). Прерванная пересборка возобновляется повторным запуском той же команды (полный рестарт пересборки). Пересборка глобальна, поэтому `--modified=false` несовместим со скоуп-флагами `-p`/`--files` — ошибка валидации до начала прогона.
+`--modified=false` выполняет полную пересборку индекса кодовой базы: TRUNCATE таблиц кодовой базы → штатный init-пайплайн (walk без pre-filter → парсинг → batch insert → постобработка → постановка фоновой задачи переобучения LSA). RTI/TRC-сессии, история `scan_runs` и `schema_migrations` сохраняются; LSA-sidecar файлы удаляются, а обучение моделей выполняет фоновая задача (см. «Фоновое переобучение LSA-моделей (spec/desc)»), `update` его не ждёт. Прогресс выводится в общем формате фаз (см. «Вывод прогона init/update»); отличие от инкрементального прогона — строка `Full rebuild: reset N codebase tables` и набор под-стадий пост-обработки как у `init` (без `reconcile` и `stale-files`). Прерванная пересборка возобновляется повторным запуском той же команды (полный рестарт пересборки). Пересборка глобальна, поэтому `--modified=false` несовместим со скоуп-флагами `-p`/`--files` — ошибка валидации до начала прогона.
 
 #### Скоупированное обновление каталога (`-p`)
 
@@ -362,9 +363,20 @@ post-processing - done 15/15 | errors=0
 finalizing - analyze
 ```
 
-Под-стадии пост-обработки в каноническом порядке: `reconcile`, `stale-files` (обе — только `update`: согласование графа связей и удаление устаревших поколений файлов), `fts-backfill`, `include-directives`, `pas-references`, `sql-calls`, `callback-events`, `retcodes`, `sql-fragments`, `spec-mentions`, `spec-deps`, `spec-profiles`, `spec-lsa`, `desc-lsa`, `cleanup-branches` — итого 15 для `update` и 13 для `init`/полной пересборки. `include-directives` выполняется синхронно, затем семь резолверов (`pas-references` … `spec-deps`) идут конкурентно — в строке бывает несколько имён; после них последовательно идут `spec-profiles`, `spec-lsa`, `desc-lsa`, `cleanup-branches`. Пример с деталью LSA: `post-processing | done 12/15 | running: spec-lsa: svd (may take 1-2 min) | errors=0`. Бюджет строки — 120 символов: при переполнении список `running` сокращается с хвостом `+N`, затем усекается деталь (`...`); сегмент `errors=` присутствует всегда.
+Под-стадии пост-обработки в каноническом порядке: `reconcile`, `stale-files` (обе — только `update`: согласование графа связей и удаление устаревших поколений файлов), `fts-backfill`, `include-directives`, `pas-references`, `sql-calls`, `callback-events`, `retcodes`, `sql-fragments`, `spec-mentions`, `spec-deps`, `spec-profiles`, `spec-lsa`, `desc-lsa`, `cleanup-branches` — итого 15 для `update` и 13 для `init`/полной пересборки. `include-directives` выполняется синхронно, затем семь резолверов (`pas-references` … `spec-deps`) идут конкурентно — в строке бывает несколько имён; после них последовательно идут `spec-profiles`, `spec-lsa`, `desc-lsa`, `cleanup-branches`. Пример с деталью LSA: `post-processing | done 12/15 | running: spec-lsa: fingerprint | errors=0`. Бюджет строки — 120 символов: при переполнении список `running` сокращается с хвостом `+N`, затем усекается деталь (`...`); сегмент `errors=` присутствует всегда.
 
-Деталь `spec-lsa`/`desc-lsa` — текущий шаг (`load corpus`, `build vocab`, `tf-idf matrix`, `svd (...)`, `save model + vocab + embeddings`); исход попадает в отчёт: `retrained`; `skipped: disabled` / `empty corpus` / `small corpus` / `empty vocab` / `corpus unchanged`; `deferred: pending N% (M/T)` — накоплено меньше порога `lsa_retrain_threshold` изменений; `failed: <шаг>`. Под-стадия, не начатая из-за отмены прогона, — `skipped: not run`.
+Деталь `spec-lsa`/`desc-lsa` — шаг оценки (`load corpus`, `fingerprint`); исход попадает в отчёт: `enqueued` (создана фоновая задача и запущен процесс обучения), `already-running` (активная задача на том же fingerprint уже выполняется); `skipped: disabled` / `empty corpus` / `small corpus` / `corpus unchanged`; `deferred: pending N% (M/T)` — накоплено меньше порога `lsa_retrain_threshold` изменений; `failed: enqueue` / `failed: save state` / `failed: spawn` / `failed: load corpus`. Шаги обучения (словарь, TF-IDF, SVD, эмбеддинги) в строке прогресса прогона не отображаются — они выполняются фоновым процессом. Под-стадия, не начатая из-за отмены прогона, — `skipped: not run`.
+
+#### Фоновое переобучение LSA-моделей (spec/desc)
+
+Обучение LSA-моделей вынесено с критического пути `init`/`update` в фоновую задачу:
+
+- Под-стадии `spec-lsa`/`desc-lsa` выполняют оценку (загрузка корпуса из БД, fingerprint, порог, `pending`) и при решении о переобучении создают запись в таблице `lsa_retrain_jobs` (частичный уникальный индекс — не более одной активной задачи на модель) и запускают отсоединённый дочерний процесс `codebase lsa-retrain --model <spec|desc> --job-id <N> [--config <абсолютный путь>]`. `init`/`update` завершаются, не дожидаясь обучения; исход виден в под-стадии (`enqueued` / `already-running` / `skipped` / `deferred` / `failed`).
+- Процесс переживает завершение родителя и закрытие консоли (Windows: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, Unix: `Setsid`), пишет лог `lsa_retrain_YYYYMMDD_HHMMSS.log` рядом с binary (при коллизии — с суффиксом `_<model>`; при недоступном каталоге — в каталог временных файлов): `nDocs × nTerms`, оценку размера плотной матрицы, пик памяти, тайминги шагов (корпус, словарь, TF-IDF, SVD, эмбеддинги, публикация) и итог.
+- Heartbeat задачи обновляется каждые ~10 с; задача с heartbeat старше ~60 с считается протухшей (stale) и при чтении отображается как `failed` (`stale heartbeat`) на лету без записи в БД; физически в `failed` она переводится при следующей постановке задачи (`reap`).
+- Если при очередном `init`/`update` fingerprint корпуса изменился относительно активной задачи, задача отменяется (проверка статуса между шагами обучения и перед публикацией; строка задачи удерживается `SELECT ... FOR UPDATE` в транзакции публикации) и ставится новая. Отмена до входа в публикацию не публикует поколение; отмена после входа проигрывает публикации.
+- Публикация поколения (словарь, эмбеддинги, `completed` в `lsa_retrain_jobs`) и переключение sidecar-файлов модели/state (`*_lsa_model.bin`, `*_lsa_state.json`) выполняются по завершении обучения; до публикации потребители используют предыдущее поколение, после публикации долгоживущие потребители (включая MCP-сервер) переключаются на новое поколение без рестарта. Сброс `pending`/`retry_fingerprint` выполняется только при успешной публикации.
+- Статус задач виден в `codebase stats`/`stats --json` и `codebase health`/`health --json` (секция `lsa_retrain`: `state`, `started_at`, `elapsed_ms`, `generation`, `error`, `pid`; в MCP — `codebase_stats`/`codebase_health`). Чтение read-only: `stats` всегда читает статус из `lsa_retrain_jobs` (не из снапшота), секция информационная и не влияет на readiness `health`.
 
 После строки завершения (`Indexing completed` / `Updating completed`) печатается отчёт `Stage timings` (тот же прогон):
 
@@ -795,14 +807,17 @@ MCP-инструмент `codebase_query_desc_search` (`text`, `kind`, `limit`) 
 - `sql_procedures.description` заполняется **только при перепарсинге файлов** —
   полная пересборка (`codebase update --modified=false`) или инкрементальный `update`
   изменённых файлов;
-- desc-LSA-модель (`desc_lsa_model.bin`) обучается, когда корпус описаний достигает
-  `desc_lsa.lsa_min_corpus` (в том числе при полной пересборке — sidecar-файлы модели
-  при ней удаляются), а затем переобучается в инкрементальном `update` по порогу
-  накопленных изменений `desc_lsa.lsa_retrain_threshold`; исход виден в под-стадии
-  `desc-lsa` прогресса (`retrained`, `deferred: pending N% (M/T)`,
-  `skipped: corpus unchanged`). До обучения модели работает exact-слой. Модель
-  настраивается секцией `[desc_lsa]` в `codebase.toml` и не зависит от спековой
-  LSA-модели.
+- desc-LSA-модель (`desc_lsa_model.bin`) обучается фоновой задачей переобучения, когда
+  корпус описаний достигает `desc_lsa.lsa_min_corpus` (в том числе при полной пересборке —
+  sidecar-файлы модели при ней удаляются), а переобучение инициируется в `init`/`update`
+  по порогу накопленных изменений `desc_lsa.lsa_retrain_threshold` (или при изменении
+  fingerprint при нулевом пороге); `init`/`update` не ожидают завершения обучения.
+  Исход постановки виден в под-стадии `desc-lsa` прогресса (`enqueued`,
+  `already-running`, `deferred: pending N% (M/T)`, `skipped: corpus unchanged`),
+  статус фоновой задачи — в секции `lsa_retrain` команд `stats`/`health` (см.
+  «Фоновое переобучение LSA-моделей (spec/desc)»). До публикации модели работает
+  exact-слой (или предыдущее поколение desc-модели). Модель настраивается секцией
+  `[desc_lsa]` в `codebase.toml` и не зависит от спековой LSA-модели.
 
 #### Inspect сущности с graph context (контекстом графа)
 
@@ -913,6 +928,8 @@ codebase stats --json
 
 `stats` (CLI и MCP `codebase_stats`) читает снапшот из таблицы `stats_snapshot`, который перезаписывается по завершении `init`/`update`. Снапшот привязан к активному поколению LSA (из sidecar-state модели `spec_lsa_state.json`): при несовпадении поколений или отсутствии снапшота статистика пересчитывается живым подсчётом и сохраняется (best-effort). Недоступный или повреждённый state — фолбэк на полный счёт spec-метрик по всем поколениям.
 
+Дополнительно `stats` и `health` (CLI и MCP) возвращают секцию `lsa_retrain` — статус фонового переобучения LSA для моделей `spec` и `desc` (`state`: `none` / `running` / `completed` / `failed` / `cancelled`, `started_at`, `elapsed_ms`, `generation`, `error`, `pid`). Секция читается напрямую из `lsa_retrain_jobs` на каждый вызов (read-only, не из снапшота): задача с устаревшим heartbeat показывается как `failed` / `stale heartbeat` без изменения записи. Для `health` секция информационная и не влияет на общий статус готовности.
+
 ### Health checks (проверки готовности)
 
 Проверка readiness (готовности) CLI, БД и индекса:
@@ -928,6 +945,8 @@ codebase health --json
 - `database`
 - `schema`
 - `index readiness` (готовность индекса по completed scan run)
+
+Дополнительно в выводе (JSON и текстовом) присутствует информационная секция `lsa_retrain` — статус фонового переобучения LSA (см. «Статистика»); на общий статус readiness она не влияет.
 
 Пример вывода:
 
@@ -1636,6 +1655,8 @@ CodeBase/
 │   ├── dsinfo.go                  # DiasoftSystemInfo: parse/list/show/delete/use
 │   ├── stats.go                   # Команда stats
 │   ├── health.go                  # Команда health
+│   ├── lsa_retrain.go             # Скрытая служебная команда lsa-retrain (фоновое обучение LSA)
+│   ├── lsa_retrain_status.go      # Форматирование статуса фонового переобучения LSA (stats/health)
 │   └── mcp.go                     # Команда запуска MCP сервера (с флагом --profile)
 ├── internal/
 │   ├── branchkey/                 # Нормализация имён продуктов и branch_key (общая для манифеста DiasoftSystemInfo и git-веток)
@@ -1665,8 +1686,12 @@ CodeBase/
 │   │   ├── indexer_postprocess_spec.go        # Спек-постпроцессор: резолв code mentions
 │   │   ├── indexer_postprocess_spec_deps.go   # depends_on_capability, иерархия capabilities, usecase_involves
 │   │   ├── indexer_postprocess_spec_profile.go # Профили OpenSpec-продуктов
-│   │   ├── indexer_postprocess_spec_lsa.go    # Обучение и публикация spec-LSA
-│   │   └── indexer_postprocess_desc_lsa.go    # Обучение и публикация desc-LSA
+│   │   ├── indexer_postprocess_spec_lsa.go    # Оценка и постановка фоновой задачи spec-LSA
+│   │   ├── indexer_postprocess_desc_lsa.go    # Оценка и постановка фоновой задачи desc-LSA
+│   │   ├── lsa_retrain.go                     # Постановка/координация фоновой задачи переобучения LSA
+│   │   ├── lsa_retrain_worker.go              # Фоновое обучение и публикация поколения LSA
+│   │   ├── lsa_spawn_windows.go               # Detached-запуск процесса lsa-retrain (Windows)
+│   │   └── lsa_spawn_other.go                 # Detached-запуск процесса lsa-retrain (Unix)
 │   ├── model/                     # Модели данных (включая spec-сущности)
 │   ├── parser/
 │   │   ├── sql/                   # SQL-парсер
@@ -1779,6 +1804,7 @@ CodeBase/
 │       ├── db_scan_runs.go        # CreateScanRun, UpdateScanRun
 │       ├── db_stats.go            # Stats — статистика индекса: снапшот stats_snapshot + живой пересчёт
 │       ├── db_lsa.go              # LSA: загрузка spec-сущностей для обучения, публикация/ротация поколений LSA
+│       ├── db_lsa_retrain.go      # Фоновые задачи переобучения LSA: enqueue/heartbeat/complete/fail/cancel/reap/publish-for-job
 │       ├── db_nullable.go         # Nullable helpers (NullableString, NullableInt, NullableInt64)
 │       ├── db_products.go         # Продукты Diasoft (product catalog)
 │       ├── db_upsert_spec.go      # Upsert spec capabilities/changes, контейнеры capability (advisory lock)
@@ -1866,6 +1892,7 @@ CodeBase/
 - `spec_embeddings` — LSA-эмбеддинги спек (embed_level, vector)
 - `desc_vocab` — словарь терминов desc-LSA (generation, term, doc_freq, idf)
 - `desc_embeddings` — LSA-эмбеддинги описаний процедур и API-контрактов (entity_type, entity_id, embed_text, embedding, embed_method, embed_dim) по поколениям
+- `lsa_retrain_jobs` — фоновые задачи переобучения LSA (model, status, pid, started_at, heartbeat_at, fingerprint, generation, error, finished_at; частичный уникальный индекс — одна активная задача на модель)
 
 ## Актуальные детали индексации
 

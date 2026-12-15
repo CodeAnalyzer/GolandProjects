@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/codebase/internal/config"
 	"github.com/codebase/internal/model"
+	"github.com/codebase/internal/store"
 )
 
 // enableSpecLSATestConfig включает spec-LSA на маленьком корпусе; sidecar-файлы
@@ -76,7 +78,8 @@ func specLSANoteByPipeline(t *testing.T, stats *model.ScanStats) string {
 }
 
 // TestSpecLSAOutcomesThroughPipeline — исходы решения spec-LSA видны в
-// заметке отчёта (дизайн D7): первый прогон — retrained, повторный без
+// заметке отчёта (дизайн D6): первый прогон — enqueued (фоновая задача без
+// синхронного обучения), после фоновой публикации повторный прогон без
 // изменений — skipped: corpus unchanged, изменение ниже порога — deferred.
 func TestSpecLSAOutcomesThroughPipeline(t *testing.T) {
 	idx, root := newTestIndexer(t)
@@ -85,12 +88,41 @@ func TestSpecLSAOutcomesThroughPipeline(t *testing.T) {
 	enableSpecLSATestConfig(t, root, 1, 10)
 	ctx := context.Background()
 
+	spawned := 0
+	idx.spawnLSARetrain = func(model string, jobID int64) error {
+		spawned++
+		return nil
+	}
+
 	initStats, err := idx.InitCtx(ctx, root, 1)
 	if err != nil {
 		t.Fatalf("InitCtx: %v", err)
 	}
-	if got := specLSANoteByPipeline(t, initStats); got != "retrained" {
-		t.Fatalf("spec-lsa note after first run = %q, want retrained", got)
+	if got := specLSANoteByPipeline(t, initStats); got != "enqueued" {
+		t.Fatalf("spec-lsa note after first run = %q, want enqueued", got)
+	}
+	if spawned != 1 {
+		t.Fatalf("spawned = %d, want 1", spawned)
+	}
+	// Синхронного обучения нет: модель появляется только после фоновой задачи.
+	if _, err := os.Stat(config.SpecLSAModelPath()); err == nil {
+		t.Fatal("spec LSA model не должен создаваться в пост-обработке (обучение фоновое)")
+	}
+	job, err := idx.db.ActiveLSARetrainJob(ctx, store.LSARetrainModelSpec)
+	if err != nil || job == nil {
+		t.Fatalf("active spec job: job=%v err=%v", job, err)
+	}
+	if job.Status != store.LSARetrainStatusRunning {
+		t.Fatalf("job status = %q, want running", job.Status)
+	}
+
+	// Обработчик фоновой задачи (как в процессе lsa-retrain) публикует поколение.
+	if err := RunLSARetrainJob(ctx, idx.db, config.Get(), job.ID, io.Discard); err != nil {
+		t.Fatalf("RunLSARetrainJob: %v", err)
+	}
+	jobDone, _ := idx.db.GetLSARetrainJob(ctx, job.ID)
+	if jobDone.Status != store.LSARetrainStatusCompleted || jobDone.Generation == "" {
+		t.Fatalf("job after run = %+v, want completed with generation", jobDone)
 	}
 
 	noopStats, err := idx.UpdateCtx(ctx, root, true, 1)
@@ -119,6 +151,9 @@ func TestSpecLSAOutcomesThroughPipeline(t *testing.T) {
 	// порог 10 не достигнут.
 	if deferredStats.SpecRequirements != 2 || deferredStats.SpecScenarios != 2 {
 		t.Fatalf("changed run requirements/scenarios = %d/%d, want 2/2", deferredStats.SpecRequirements, deferredStats.SpecScenarios)
+	}
+	if spawned != 1 {
+		t.Fatalf("spawned after skip/defer = %d, want 1 (новая задача не ставится)", spawned)
 	}
 }
 

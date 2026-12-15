@@ -83,12 +83,13 @@ type statsLastScanSummary struct {
 }
 
 type statsResponse struct {
-	Success       bool                 `json:"success"`
-	FormatVersion string               `json:"format_version"`
-	Command       string               `json:"command"`
-	Files         statsFilesSummary    `json:"files"`
-	Entities      statsEntitiesSummary `json:"entities"`
-	LastScan      statsLastScanSummary `json:"last_scan"`
+	Success       bool                                  `json:"success"`
+	FormatVersion string                                `json:"format_version"`
+	Command       string                                `json:"command"`
+	Files         statsFilesSummary                     `json:"files"`
+	Entities      statsEntitiesSummary                  `json:"entities"`
+	LastScan      statsLastScanSummary                  `json:"last_scan"`
+	LSARetrain    map[string]store.LSARetrainStatusInfo `json:"lsa_retrain,omitempty"`
 }
 
 type statsErrorResponse struct {
@@ -205,6 +206,8 @@ var statsCmd = &cobra.Command{
 		fmt.Printf("  Status:          %s\n", stats.LastScanStatus)
 		fmt.Printf("  Encoding refined: %d\n", stats.LastScanEncodingRefined)
 		fmt.Printf("  XML skipped:     %d\n", stats.LastScanXMLSkipped)
+		fmt.Printf("\n")
+		printLSARetrainStatuses(stats.LSARetrain)
 
 		return nil
 	},
@@ -297,6 +300,7 @@ func buildStatsResponse(stats *store.Stats) statsResponse {
 			EncodingRefined: stats.LastScanEncodingRefined,
 			XMLSkipped:      stats.LastScanXMLSkipped,
 		},
+		LSARetrain: stats.LSARetrain,
 	}
 	if !stats.LastScanStarted.IsZero() {
 		response.LastScan.Started = stats.LastScanStarted.Format("2006-01-02T15:04:05Z07:00")

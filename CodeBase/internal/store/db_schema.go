@@ -10,7 +10,7 @@ import (
 // КОНТРАКТ: любое изменение DDL-списка InitSchemaCtx (колонки, индексы,
 // ограничения, миграции) требует bump этой версии — иначе fast-path
 // пропустит проход и новое DDL молча не применится на существующих БД.
-const CurrentSchemaVersion = "codebase_schema_v11"
+const CurrentSchemaVersion = "codebase_schema_v12"
 
 const schemaInitLockKey = "codebase/schema-init"
 
@@ -1059,6 +1059,22 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 			embed_dim    INTEGER NOT NULL DEFAULT 128,
 			updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
+		// Фоновые задачи переобучения LSA (change lsa-retrain-off-critical-path):
+		// постановка из пост-обработки init/update, обучение — отсоединённым
+		// процессом; частичный уникальный индекс гарантирует не более одной
+		// активной задачи на модель. Статусы: running | completed | failed | cancelled.
+		`CREATE TABLE IF NOT EXISTS lsa_retrain_jobs (
+			id           BIGSERIAL PRIMARY KEY,
+			model        TEXT NOT NULL,
+			status       TEXT NOT NULL,
+			pid          INTEGER NOT NULL DEFAULT 0,
+			started_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			fingerprint  TEXT NOT NULL DEFAULT '',
+			generation   TEXT NOT NULL DEFAULT '',
+			error        TEXT NOT NULL DEFAULT '',
+			finished_at  TIMESTAMPTZ
+		)`,
 		`CREATE EXTENSION IF NOT EXISTS pg_trgm`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_ds_products_product_name ON ds_products(product_name)`,
 		`CREATE INDEX IF NOT EXISTS idx_files_scan_run_id ON files(scan_run_id)`,
@@ -1216,6 +1232,9 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 		// Индексы desc-LSA публикаций
 		`CREATE INDEX IF NOT EXISTS idx_desc_vocab_term ON desc_vocab(generation, term)`,
 		`CREATE INDEX IF NOT EXISTS idx_desc_embeddings_entity ON desc_embeddings(generation, entity_type, entity_id)`,
+		// Фоновые задачи переобучения LSA: одна активная задача на модель
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_lsa_retrain_jobs_active_model ON lsa_retrain_jobs(model) WHERE status = 'running'`,
+		`CREATE INDEX IF NOT EXISTS idx_lsa_retrain_jobs_model_started ON lsa_retrain_jobs(model, started_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_spec_capabilities_fts ON spec_capabilities USING GIN (search_vector)`,
 		`CREATE INDEX IF NOT EXISTS idx_spec_requirements_fts ON spec_requirements USING GIN (search_vector)`,
 		`CREATE INDEX IF NOT EXISTS idx_spec_scenarios_fts ON spec_scenarios USING GIN (search_vector)`,
