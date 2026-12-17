@@ -267,8 +267,9 @@ func (idx *Indexer) analyzeAfterRun(ctx context.Context, rootPath string) {
 // накопления по миллиону мёртвых кортежей. Отменённый контекст пропускает
 // этап (autovacuum догонит), ошибка — только предупреждение: статус прогона
 // зафиксирован до шага. Длительность входит в FinalizingMs и отдельно
-// фиксируется в VacuumMs и в лог индексатора (печать в консоль разрывала бы
-// строку прогресса).
+// фиксируется в VacuumMs (печатается в Stage timings); в лог ошибок при
+// успехе ничего не пишется — indexer_errors_*.log содержит только ошибки
+// (контракт TestRegTableIndexing: безошибочный init оставляет лог пустым).
 func (idx *Indexer) vacuumAfterRun(ctx context.Context, rootPath string, stats *model.ScanStats) {
 	if ctx.Err() != nil {
 		return
@@ -278,9 +279,7 @@ func (idx *Indexer) vacuumAfterRun(ctx context.Context, rootPath string, stats *
 	stats.VacuumMs = time.Since(start).Milliseconds()
 	if err != nil {
 		idx.logError(rootPath, "VACUUM warning: %v", err)
-		return
 	}
-	idx.errorLogger.Printf("VACUUM churn tables: elapsed_ms=%d", stats.VacuumMs)
 }
 
 func (idx *Indexer) UpdateCtx(ctx context.Context, rootPath string, onlyModified bool, parallel int) (*model.ScanStats, error) {

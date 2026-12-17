@@ -83,15 +83,13 @@ func (idx *Indexer) detectProductProfile(ctx context.Context, cfg *store.SpecCon
 		profile.HasChanges = hasChanges
 	}
 
-	// 7. HasAudit: проверяем наличие audit-файлов
-	hasAudit, err := idx.db.HasSpecAudit(ctx, cfg.ID)
+	// 7–8. HasAudit / HasADR: наличие каталогов audit и adr под корнем
+	// конфигурации — одним запросом по префиксу корня (change
+	// optimize-spec-profiles-detection: прежняя область по scan_run_id строки
+	// config.yaml читала все файлы прогона и была неверна для поздних файлов).
+	hasAudit, hasADR, err := idx.db.DetectSpecDirectories(ctx, cfg.RootDir)
 	if err == nil {
 		profile.HasAudit = hasAudit
-	}
-
-	// 8. HasADR: проверяем наличие ADR-файлов (architecture decision records)
-	hasADR, err := idx.db.HasSpecADR(ctx, cfg.ID)
-	if err == nil {
 		profile.HasADR = hasADR
 	}
 

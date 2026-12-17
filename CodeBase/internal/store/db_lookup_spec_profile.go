@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // SpecConfigProfileRow — минимальные данные config для детекции профиля.
@@ -201,6 +202,9 @@ func (db *DB) LoadSpecConfigHierarchy(ctx context.Context, configID int64) ([]Sp
 }
 
 // LoadAllSpecConfigsForProfile загружает все spec_configs для детекции профиля.
+// RootDir — каноническая форма корня (разделитель '/', без хвостового '/') для
+// обоих источников: сохранённого spec_configs.root_dir и, при его отсутствии,
+// каталога config.yaml по rel_path (change optimize-spec-profiles-detection).
 func (db *DB) LoadAllSpecConfigsForProfile(ctx context.Context) ([]*SpecConfigProfileRow, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT sc.id, sc.file_id, COALESCE(sc.root_dir, ''), f.rel_path
@@ -221,7 +225,7 @@ func (db *DB) LoadAllSpecConfigsForProfile(ctx context.Context) ([]*SpecConfigPr
 		if err := rows.Scan(&r.ID, &r.FileID, &storedRootDir, &configPath); err != nil {
 			return nil, err
 		}
-		r.RootDir = strings.ReplaceAll(storedRootDir, `\`, "/")
+		r.RootDir = normalizeSpecRootDir(storedRootDir)
 		if r.RootDir != "" {
 			result = append(result, &r)
 			continue
@@ -429,38 +433,53 @@ func (db *DB) HasSpecChanges(ctx context.Context, configID int64) (bool, error) 
 	return exists, nil
 }
 
-func (db *DB) hasSpecDirectory(ctx context.Context, configID int64, directory string) (bool, error) {
-	var exists bool
-	err := db.QueryRowContext(ctx, `
-		WITH config_root AS (
-			SELECT cf.scan_run_id,
-			       REGEXP_REPLACE(REPLACE(cf.rel_path, CHR(92), '/'), '/[^/]+$', '') AS root_path
-			FROM spec_configs sc
-			JOIN files cf ON cf.id = sc.file_id
-			WHERE sc.id = $1
-		), scoped_files AS (
-			SELECT SUBSTRING(REPLACE(f.rel_path, CHR(92), '/') FROM CHAR_LENGTH(cr.root_path) + 2) AS root_rel_path
-			FROM config_root cr
-			JOIN files f ON f.scan_run_id = cr.scan_run_id
-			WHERE LEFT(REPLACE(f.rel_path, CHR(92), '/'), CHAR_LENGTH(cr.root_path) + 1) = cr.root_path || '/'
-		)
-		SELECT EXISTS(
-			SELECT 1 FROM scoped_files
-			WHERE root_rel_path ~* ('(^|/)' || $2 || '(/|$)')
-		)
-	`, configID, directory).Scan(&exists)
-	if err != nil {
-		return false, err
+// DetectSpecDirectories определяет по одному запросу наличие под корнем
+// конфигурации каталогов audit и adr (change optimize-spec-profiles-detection).
+// Область — все проиндексированные файлы под rootDir независимо от того, каким
+// прогоном они проиндексированы: прежняя область «файлы того же scan_run_id,
+// что и config.yaml» читала по индексу до 776 тыс. строк за вызов (114 вызовов
+// = 177.6 с под-стадии spec-profiles на Work) и была неверна для файлов,
+// добавленных позже, и для config.yaml, переиндексированного в малом прогоне.
+//
+// Диапазон LOWER(rel_path) >= root||'/' AND < root||'0' использует
+// idx_files_lower_rel_path (plain btree) и читает только файлы под корнем:
+// строки под «root/» лежат в [root/, root0), пока collation БД упорядочивает
+// '/' непосредственно перед '0' (проверено на Russian_Russia.1251; тест
+// эквивалентности префиксному условию ловит смену collation). Каталог считается
+// присутствующим, если относительный путь содержит сегмент audit/adr без учёта
+// регистра (segment regex, как раньше). Пустой корень — false, false без SQL.
+func (db *DB) DetectSpecDirectories(ctx context.Context, rootDir string) (hasAudit, hasADR bool, err error) {
+	rootDir = normalizeSpecRootDir(rootDir)
+	if rootDir == "" {
+		return false, false, nil
 	}
-	return exists, nil
+	// Смещение SUBSTRING — в символах, как CHAR_LENGTH прежнего запроса:
+	// rel_path может содержать кириллицу, где байтовая длина отлична от char_length.
+	relStart := utf8.RuneCountInString(rootDir) + 2
+	err = db.QueryRowContext(ctx, `
+		SELECT COALESCE(bool_or(root_rel_path ~* '(^|/)audit(/|$)'), false),
+		       COALESCE(bool_or(root_rel_path ~* '(^|/)adr(/|$)'), false)
+		FROM (
+			-- substring(text, int) с явным кастом: у функции есть и форма
+			-- substring(text, text) (= substring(string FROM pattern), regex),
+			-- и для нетипизированного параметра PG предпочитает text — тогда
+			-- смещение трактуется как шаблон и результат NULL.
+			SELECT SUBSTRING(f.rel_path, $2::int) AS root_rel_path
+			FROM files f
+			WHERE LOWER(f.rel_path) >= $1 || '/' AND LOWER(f.rel_path) < $1 || '0'
+		) scoped
+	`, strings.ToLower(rootDir), relStart).Scan(&hasAudit, &hasADR)
+	if err != nil {
+		return false, false, fmt.Errorf("detect spec directories: %w", err)
+	}
+	return hasAudit, hasADR, nil
 }
 
-// HasSpecAudit проверяет наличие audit-файлов внутри openspec-корня config.
-func (db *DB) HasSpecAudit(ctx context.Context, configID int64) (bool, error) {
-	return db.hasSpecDirectory(ctx, configID, "audit")
-}
-
-// HasSpecADR проверяет наличие ADR-файлов (architecture decision records).
-func (db *DB) HasSpecADR(ctx context.Context, configID int64) (bool, error) {
-	return db.hasSpecDirectory(ctx, configID, "adr")
+// normalizeSpecRootDir приводит корень openspec-конфигурации к разделителю '/'
+// и убирает хвостовой '/', чтобы диапазонный предикат DetectSpecDirectories и
+// смещение SUBSTRING строились от канонической формы для обоих источников
+// корня — сохранённого spec_configs.root_dir и каталога config.yaml.
+func normalizeSpecRootDir(root string) string {
+	root = strings.ReplaceAll(root, `\`, "/")
+	return strings.TrimSuffix(root, "/")
 }

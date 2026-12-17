@@ -555,8 +555,14 @@ func TestTRCEventsSpidIDIndexSupportsKeysetPagination(t *testing.T) {
 	}
 }
 
+// TestSpecProfileDirectoriesAreScopedToConfigRoot — детекция audit/adr по
+// корню конфигурации (change optimize-spec-profiles-detection): корень берётся
+// из LoadAllSpecConfigsForProfile (сохранённый root_dir либо каталог
+// config.yaml по rel_path), область — файлы под корнем независимо от
+// scan_run_id; изоляция корней и сегментность regex.
 func TestSpecProfileDirectoriesAreScopedToConfigRoot(t *testing.T) {
 	db := testutil.Open(t)
+	ctx := context.Background()
 	var scanRunID int64
 	if err := db.QueryRow(`INSERT INTO scan_runs (root_path, status) VALUES ('repo', 'completed') RETURNING id`).Scan(&scanRunID); err != nil {
 		t.Fatalf("insert scan run: %v", err)
@@ -574,34 +580,60 @@ func TestSpecProfileDirectoriesAreScopedToConfigRoot(t *testing.T) {
 	}
 	configAFileID := insertFile("products/a/openspec/config.yaml")
 	configBFileID := insertFile("products/b/openspec/config.yaml")
+	configCFileID := insertFile("products/c/openspec/config.yaml")
 	insertFile("products/a/openspec/audit/report.md")
 	insertFile("products/a/openspec/docs/adr/0001.md")
-	var configAID, configBID int64
-	if err := db.QueryRow(`INSERT INTO spec_configs (file_id, product_name) VALUES ($1, 'a') RETURNING id`, configAFileID).Scan(&configAID); err != nil {
+	insertFile("products/a/openspec/specs/auditor/spec.md")
+	insertFile("products/c/openspec/audit/x.md")
+	insertFile("products/c/openspec/docs/adr/y.md")
+	// b: только подстроки — оба признака false.
+	insertFile("products/b/openspec/specs/auditor/spec.md")
+	insertFile("products/b/openspec/docs/adr-spec/x.md")
+	// a и b — без root_dir (корень выводится из пути config.yaml); c —
+	// сохранённый root_dir с обратными слэшами и хвостовым '/'.
+	if _, err := db.Exec(`INSERT INTO spec_configs (file_id, product_name) VALUES ($1, 'a')`, configAFileID); err != nil {
 		t.Fatalf("insert config a: %v", err)
 	}
-	if err := db.QueryRow(`INSERT INTO spec_configs (file_id, product_name) VALUES ($1, 'b') RETURNING id`, configBFileID).Scan(&configBID); err != nil {
+	if _, err := db.Exec(`INSERT INTO spec_configs (file_id, product_name) VALUES ($1, 'b')`, configBFileID); err != nil {
 		t.Fatalf("insert config b: %v", err)
 	}
+	if _, err := db.Exec(`INSERT INTO spec_configs (file_id, product_name, root_dir) VALUES ($1, 'c', 'products\c\openspec\')`, configCFileID); err != nil {
+		t.Fatalf("insert config c: %v", err)
+	}
 
+	configs, err := db.LoadAllSpecConfigsForProfile(ctx)
+	if err != nil {
+		t.Fatalf("LoadAllSpecConfigsForProfile: %v", err)
+	}
+	byFile := map[int64]*store.SpecConfigProfileRow{}
+	for _, c := range configs {
+		byFile[c.FileID] = c
+	}
 	for _, tc := range []struct {
 		name     string
-		configID int64
-		check    func(context.Context, int64) (bool, error)
-		want     bool
+		fileID   int64
+		wantRoot string
+		wantA    bool
+		wantD    bool
 	}{
-		{name: "audit in root a", configID: configAID, check: db.HasSpecAudit, want: true},
-		{name: "adr in root a", configID: configAID, check: db.HasSpecADR, want: true},
-		{name: "audit absent in root b", configID: configBID, check: db.HasSpecAudit, want: false},
-		{name: "adr absent in root b", configID: configBID, check: db.HasSpecADR, want: false},
+		{"a: root from config.yaml path, audit and adr segments", configAFileID, "products/a/openspec", true, true},
+		{"b: substring-only (auditor, adr-spec)", configBFileID, "products/b/openspec", false, false},
+		{"c: stored root_dir with backslashes and trailing slash", configCFileID, "products/c/openspec", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := tc.check(context.Background(), tc.configID)
+			cfg, ok := byFile[tc.fileID]
+			if !ok {
+				t.Fatalf("config for file %d not loaded", tc.fileID)
+			}
+			if cfg.RootDir != tc.wantRoot {
+				t.Fatalf("RootDir = %q, want %q", cfg.RootDir, tc.wantRoot)
+			}
+			gotA, gotD, err := db.DetectSpecDirectories(ctx, cfg.RootDir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got != tc.want {
-				t.Fatalf("got %v, want %v", got, tc.want)
+			if gotA != tc.wantA || gotD != tc.wantD {
+				t.Fatalf("audit=%v adr=%v, want %v/%v", gotA, gotD, tc.wantA, tc.wantD)
 			}
 		})
 	}

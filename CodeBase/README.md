@@ -367,6 +367,8 @@ finalizing - analyze
 
 Деталь `spec-lsa`/`desc-lsa` — шаг оценки (`load corpus`, `fingerprint`); исход попадает в отчёт: `enqueued` (создана фоновая задача и запущен процесс обучения), `already-running` (активная задача на том же fingerprint уже выполняется); `skipped: disabled` / `empty corpus` / `small corpus` / `corpus unchanged`; `deferred: pending N% (M/T)` — накоплено меньше порога `lsa_retrain_threshold` изменений; `failed: enqueue` / `failed: save state` / `failed: spawn` / `failed: load corpus`. Шаги обучения (словарь, TF-IDF, SVD, эмбеддинги) в строке прогресса прогона не отображаются — они выполняются фоновым процессом. Под-стадия, не начатая из-за отмены прогона, — `skipped: not run`.
 
+`spec-profiles` — детекция профиля продукта для каждой openspec-конфигурации (восемь признаков, от `usecase_layout` до `has_adr`): читает только файлы под openspec-корнем конфигурации (индексный диапазон по префиксу корня, ≤ 1 с на FA-масштабе для ~57 конфигураций), независимо от того, каким прогоном они проиндексированы; остаток под-стадии (≤ 10 с на FA) — шесть дешёвых детекторов по `spec_config_id` и запись профиля. До build 1771 детекция каталогов `audit`/`adr` читала все файлы прогона по `scan_run_id` строки `config.yaml` (184 с за под-стадию) и была неверна для файлов, добавленных позже.
+
 #### Фоновое переобучение LSA-моделей (spec/desc)
 
 Обучение LSA-моделей вынесено с критического пути `init`/`update` в фоновую задачу:
@@ -405,7 +407,7 @@ Stage timings:
     spec-lsa:                2177 ms (skipped: corpus unchanged)
     desc-lsa:                3478 ms (skipped: corpus unchanged)
     cleanup-branches:           0 ms
-  Finalizing:       48647 ms (scan run, ANALYZE, VACUUM)
+  Finalizing:       48647 ms (scan run, ANALYZE, VACUUM 13403 ms)
   Total:            155246 ms
   Unaccounted:      2 ms
 ```
@@ -414,7 +416,7 @@ Stage timings:
 
 В `Stats` прогона `update` есть строки `Pre-filtered` (пропуск по mtime+size) и `Hash unchanged` (совпавший хеш содержимого); их сумма равна `unchanged` строки `indexing`. Исход прогона по файлам (`files_added`, `files_updated`, `files_deleted`) фиксируется в записи `scan_runs` этого прогона — история прогонов читается прямо из БД без консольного вывода.
 
-Фаза `finalizing` — три шага: фиксация `scan_runs`, `ANALYZE` таблиц кодовой базы и `VACUUM (ANALYZE) relations` (churn-таблица глобальных перевставок спек-рёбер; на FA-масштабе 12 с). Ошибка ANALYZE/VACUUM — предупреждение в лог, статус прогона не меняется; длительность VACUUM входит в `Finalizing` и пишется в лог индексатора (`VACUUM churn tables: elapsed_ms=…`).
+Фаза `finalizing` — три шага: фиксация `scan_runs`, `ANALYZE` таблиц кодовой базы и `VACUUM (ANALYZE) relations` (churn-таблица глобальных перевставок спек-рёбер; на FA-масштабе 12 с). Ошибка ANALYZE/VACUUM — предупреждение в лог, статус прогона не меняется; длительность VACUUM входит в `Finalizing` и печатается в его скобках: `Finalizing: 48647 ms (scan run, ANALYZE, VACUUM 13403 ms)`.
 
 #### Per-file профиль индексации
 
