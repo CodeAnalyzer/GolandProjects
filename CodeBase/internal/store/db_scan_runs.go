@@ -2,6 +2,26 @@ package store
 
 import "context"
 
+// ScanRunTotals — итог прогона, фиксируемый в scan_runs при финализации.
+// Позиционные аргументы UpdateScanRun (семь) с добавлением исхода по файлам
+// стали бы десятью — за пределами читаемости, поэтому структура (change
+// reduce-incremental-update-dead-tuples).
+type ScanRunTotals struct {
+	FilesScanned    int
+	FilesIndexed    int
+	ErrorsCount     int
+	EncodingRefined int
+	XMLSkipped      int
+	// Исход по файлам: новые пути, переиндексированные изменённые и
+	// удалённые из индекса (в режиме --files удалений нет по построению;
+	// в init/full rebuild добавленные = files_indexed). Записи прогонов
+	// до появления колонок сохраняют DEFAULT 0.
+	FilesAdded   int
+	FilesUpdated int
+	FilesDeleted int
+	Status       string
+}
+
 // CreateScanRun создаёт запись о запуске сканирования
 func (db *DB) CreateScanRun(ctx context.Context, rootPath string) (int64, error) {
 	var id int64
@@ -48,8 +68,9 @@ func (db *DB) MaxScanRunID(ctx context.Context) (int64, error) {
 }
 
 // UpdateScanRun обновляет статус сканирования и метрики прогона
-// (encoding_refined/xml_skipped — сводные счётчики кодировки/skip).
-func (db *DB) UpdateScanRun(ctx context.Context, id int64, filesScanned, filesIndexed, errorsCount, encodingRefined, xmlSkipped int, status string) error {
+// (encoding_refined/xml_skipped — сводные счётчики кодировки/skip;
+// files_added/files_updated/files_deleted — исход по файлам).
+func (db *DB) UpdateScanRun(ctx context.Context, id int64, totals ScanRunTotals) error {
 	_, err := db.ExecContext(ctx, `
 		UPDATE scan_runs
 		SET finished_at = NOW(),
@@ -58,8 +79,12 @@ func (db *DB) UpdateScanRun(ctx context.Context, id int64, filesScanned, filesIn
 		    files_indexed = $2,
 		    errors_count = $3,
 		    encoding_refined = $4,
-		    xml_skipped = $5
-		WHERE id = $7
-	`, filesScanned, filesIndexed, errorsCount, encodingRefined, xmlSkipped, status, id)
+		    xml_skipped = $5,
+		    files_added = $7,
+		    files_updated = $8,
+		    files_deleted = $9
+		WHERE id = $10
+	`, totals.FilesScanned, totals.FilesIndexed, totals.ErrorsCount, totals.EncodingRefined, totals.XMLSkipped,
+		totals.Status, totals.FilesAdded, totals.FilesUpdated, totals.FilesDeleted, id)
 	return err
 }

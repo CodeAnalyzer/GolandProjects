@@ -37,9 +37,11 @@ var resetTables = []string{
 }
 
 // keptTables — таблицы, сохраняемые при пересборке: анализаторы (RTI/TRC)
-// и служебные (schema_migrations, scan_runs — история прогонов).
+// и служебные (schema_migrations, scan_runs — история прогонов;
+// lsa_retrain_jobs — история фоновых задач LSA, не усекается, протухшие
+// running-задачи разруливает reaper по heartbeat).
 var keptTables = []string{
-	"scan_runs", "schema_migrations",
+	"scan_runs", "schema_migrations", "lsa_retrain_jobs",
 	"rti_sessions", "rti_calls", "rti_params", "rti_checkpoints",
 	"rti_blog_blocks", "rti_blog_tables", "rti_client_events",
 	"trc_sessions", "trc_events",

@@ -57,7 +57,7 @@ post-processing → spec-профили → LSA.
 
 ### Точки входа
 
-- `main.go` → `cmd.Execute()` (`cmd/root.go`); версия `0.9.6`, build `1758`.
+- `main.go` → `cmd.Execute()` (`cmd/root.go`); версия `0.9.6`, build `1770`.
 - CLI-команды: `init`, `update`, `query`, `stats`, `health`, `review`, `rti`,
   `trc`, `dsinfo`, `mcp`.
 - MCP: `cmd/mcp.go` → `mcp.RunStdio(version, profile, logger)` — JSON-RPC over
@@ -75,7 +75,11 @@ post-processing → spec-профили → LSA.
   JS, `.t01`-подписчики, API-макросы, include-директивы) собираются при парсинге и
   резолвятся глобально в параллельной пост-обработке; `DELETE` выполняется до горутин.
 - **Инкрементальный update**: pre-filter по mtime+size, hash SHA-256,
-  каскадное удаление устаревших/исчезнувших файлов.
+  каскадное удаление устаревших/исчезнувших файлов. Перевставка спек-рёбер
+  `references_code` идемпотентна по содержимому (сравнение множеств с БД; при
+  совпадении DELETE/COPY не выполняются). Финализация: ANALYZE таблиц +
+  `VACUUM (ANALYZE) relations` (churn-таблица; ошибка — предупреждение);
+  исход прогона по файлам (`files_added/updated/deleted`) пишется в `scan_runs`.
 - **Прогресс прогона**: фазы `preparing` → `indexing` → `post-processing` →
   `finalizing` (`statsCollector` и чистый рендер `renderProgressLine` в
   `indexer.go`, репортер `startProgressReporter`); под-стадии пост-обработки —

@@ -377,6 +377,7 @@ finalizing - analyze
 - Если при очередном `init`/`update` fingerprint корпуса изменился относительно активной задачи, задача отменяется (проверка статуса между шагами обучения и перед публикацией; строка задачи удерживается `SELECT ... FOR UPDATE` в транзакции публикации) и ставится новая. Отмена до входа в публикацию не публикует поколение; отмена после входа проигрывает публикации.
 - Публикация поколения (словарь, эмбеддинги, `completed` в `lsa_retrain_jobs`) и переключение sidecar-файлов модели/state (`*_lsa_model.bin`, `*_lsa_state.json`) выполняются по завершении обучения; до публикации потребители используют предыдущее поколение, после публикации долгоживущие потребители (включая MCP-сервер) переключаются на новое поколение без рестарта. Сброс `pending`/`retry_fingerprint` выполняется только при успешной публикации.
 - Статус задач виден в `codebase stats`/`stats --json` и `codebase health`/`health --json` (секция `lsa_retrain`: `state`, `started_at`, `elapsed_ms`, `generation`, `error`, `pid`; в MCP — `codebase_stats`/`codebase_health`). Чтение read-only: `stats` всегда читает статус из `lsa_retrain_jobs` (не из снапшота), секция информационная и не влияет на readiness `health`.
+- `health` также показывает две информационные секции (build ≥ 1770): `storage` — по churn-таблицам (`relations`) число мёртвых кортежей и их доля в процентах (`dead_pct = dead / (live + dead) × 100`), эффективный порог autovacuum с учётом reloptions, заполнение порога (`threshold_fill_pct`; ≥ 80 % — `warning`), `last_vacuum`/`last_autovacuum`/`last_analyze`; `stats_epoch` — время старта сервера, время последнего сброса статистики и признак нечистого рестарта (`unclean_restart`: после нечистого останова PG 15+ счётчики `pg_stat_*` начинаются с нуля). Обе секции не влияют на статус readiness и exit code; при ошибке запроса секция сериализуется единственным полем `error`.
 
 После строки завершения (`Indexing completed` / `Updating completed`) печатается отчёт `Stage timings` (тот же прогон):
 
@@ -404,14 +405,16 @@ Stage timings:
     spec-lsa:                2177 ms (skipped: corpus unchanged)
     desc-lsa:                3478 ms (skipped: corpus unchanged)
     cleanup-branches:           0 ms
-  Finalizing:       48647 ms (scan run, ANALYZE)
+  Finalizing:       48647 ms (scan run, ANALYZE, VACUUM)
   Total:            155246 ms
   Unaccounted:      2 ms
 ```
 
 Строки подготовительных фаз с нулевым временем не печатаются (`Prep rel-path` — только `update`); при индексации файлов добавляются `Save (Σ workers)`, `Parse (Σ workers)`, `Parallel efficiency` (Σ / wall-clock) и `Parse+insert` (wall-clock post-walk, для `update`). Конкурентные под-стадии измеряются независимо, поэтому сумма строк с отступом может превышать `Post-processing`; в балансе времени участвует только само `Post-processing`. `Total` — от баннера прогона до конца финализации; `Unaccounted = Total − (подготовительные фазы + Walk+save + Parse+insert + Post-processing + Finalizing)` — в норме близко к нулю и служит индикатором неучтённого времени.
 
-В `Stats` прогона `update` есть строки `Pre-filtered` (пропуск по mtime+size) и `Hash unchanged` (совпавший хеш содержимого); их сумма равна `unchanged` строки `indexing`.
+В `Stats` прогона `update` есть строки `Pre-filtered` (пропуск по mtime+size) и `Hash unchanged` (совпавший хеш содержимого); их сумма равна `unchanged` строки `indexing`. Исход прогона по файлам (`files_added`, `files_updated`, `files_deleted`) фиксируется в записи `scan_runs` этого прогона — история прогонов читается прямо из БД без консольного вывода.
+
+Фаза `finalizing` — три шага: фиксация `scan_runs`, `ANALYZE` таблиц кодовой базы и `VACUUM (ANALYZE) relations` (churn-таблица глобальных перевставок спек-рёбер; на FA-масштабе 12 с). Ошибка ANALYZE/VACUUM — предупреждение в лог, статус прогона не меняется; длительность VACUUM входит в `Finalizing` и пишется в лог индексатора (`VACUUM churn tables: elapsed_ms=…`).
 
 #### Per-file профиль индексации
 

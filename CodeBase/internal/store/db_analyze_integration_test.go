@@ -12,8 +12,10 @@ import (
 
 // TestAnalyzeCodebaseTables — единый ANALYZE после init/update (change
 // optimize-query-search-bottlenecks): после вызова last_analyze установлен
-// у таблиц списка; отменённый контекст возвращает ошибку (вызывающий
-// трактует её как warning, статус прогона не меняется).
+// у таблиц списка (relations вне списка с change reduce-incremental-update-
+// dead-tuples — анализируется в составе VACUUM churn-таблиц); отменённый
+// контекст возвращает ошибку (вызывающий трактует её как warning, статус
+// прогона не меняется).
 func TestAnalyzeCodebaseTables(t *testing.T) {
 	db := testutil.Open(t)
 	ctx := context.Background()

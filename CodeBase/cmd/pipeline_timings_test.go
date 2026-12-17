@@ -55,7 +55,7 @@ func TestFormatPipelineTimingsUpdate(t *testing.T) {
 		"    spec-lsa:                   0 ms (skipped: corpus unchanged)\n" +
 		"    desc-lsa:              120000 ms\n" +
 		"    cleanup-branches:           3 ms\n" +
-		"  Finalizing:       38000 ms (scan run, ANALYZE)\n" +
+		"  Finalizing:       38000 ms (scan run, ANALYZE, VACUUM)\n" +
 		"  Total:            190071 ms\n" +
 		"  Unaccounted:      41 ms\n"
 
@@ -120,7 +120,7 @@ func TestFormatPipelineTimingsInit(t *testing.T) {
 		"  Parse (Σ workers): 9000 ms\n",
 		"  Parallel efficiency: 2.4x (Σ / wall-clock)\n",
 		"  Post-processing: 400 ms\n",
-		"  Finalizing:       20 ms (scan run, ANALYZE)\n",
+		"  Finalizing:       20 ms (scan run, ANALYZE, VACUUM)\n",
 		"  Total:            5571 ms\n",
 		"  Unaccounted:      1 ms\n",
 	} {

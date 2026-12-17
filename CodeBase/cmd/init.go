@@ -82,7 +82,7 @@ func formatPipelineTimings(stats *model.ScanStats) string {
 		}
 		fmt.Fprintf(&b, "    %-20s%9d ms%s\n", st.ID+":", st.Ms, note)
 	}
-	fmt.Fprintf(&b, "  Finalizing:       %d ms (scan run, ANALYZE)\n", stats.FinalizingMs)
+	fmt.Fprintf(&b, "  Finalizing:       %d ms (scan run, ANALYZE, VACUUM)\n", stats.FinalizingMs)
 	fmt.Fprintf(&b, "  Total:            %d ms\n", stats.TotalMs)
 	fmt.Fprintf(&b, "  Unaccounted:      %d ms\n", stats.UnaccountedMs)
 	return b.String()

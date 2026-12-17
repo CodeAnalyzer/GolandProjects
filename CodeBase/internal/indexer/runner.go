@@ -13,6 +13,7 @@ import (
 	"github.com/codebase/internal/config"
 	"github.com/codebase/internal/fswalk"
 	"github.com/codebase/internal/model"
+	"github.com/codebase/internal/store"
 )
 
 func (idx *Indexer) walkerPatterns() ([]string, []string) {
@@ -159,6 +160,13 @@ errorLoopInit:
 	endCleanup()
 	postProcessDone := time.Now()
 	stats := collector.Snapshot()
+	// Исход прогона по файлам для scan_runs (change
+	// reduce-incremental-update-dead-tuples): в init (и полной пересборке,
+	// делегирующей сюда) каждый файл новый, переиндексаций и удалений нет.
+	// finalizeRun не получает режим прогона, а по счётчикам «init» и «update
+	// без добавленных файлов» неотличимы — поэтому заполняется здесь, до
+	// финализации. Вывод init эти поля не печатает.
+	stats.FilesAdded = stats.FilesIndexed
 	// Подготовительное окно init: схема (через prepStartedAt из cmd) +
 	// scan run + discovery; safety-net/load state в init нет.
 	stats.PrepMiscMs = prepMiscDone.Sub(prepStartedAt).Milliseconds()
@@ -191,7 +199,17 @@ func (idx *Indexer) finalizeRun(ctx context.Context, rootPath string, collector 
 
 	collector.SetPhase(model.RunPhaseFinalizing)
 	collector.Add(func(s *model.ScanStats) { s.Stage = "scan run" })
-	if err := idx.db.UpdateScanRun(finalizeCtx, scanRunID, stats.FilesScanned, stats.FilesIndexed, stats.Errors, stats.EncodingRefined, stats.XMLSkipped, status); err != nil {
+	if err := idx.db.UpdateScanRun(finalizeCtx, scanRunID, store.ScanRunTotals{
+		FilesScanned:    stats.FilesScanned,
+		FilesIndexed:    stats.FilesIndexed,
+		ErrorsCount:     stats.Errors,
+		EncodingRefined: stats.EncodingRefined,
+		XMLSkipped:      stats.XMLSkipped,
+		FilesAdded:      stats.FilesAdded,
+		FilesUpdated:    stats.FilesUpdated,
+		FilesDeleted:    stats.FilesDeleted,
+		Status:          status,
+	}); err != nil {
 		return nil, fmt.Errorf("failed to finalize scan run: %w", err)
 	}
 	// ANALYZE после успешного прогона (change optimize-query-search-
@@ -200,6 +218,13 @@ func (idx *Indexer) finalizeRun(ctx context.Context, rootPath string, collector 
 	// прогона уже зафиксирован и не меняется.
 	collector.Add(func(s *model.ScanStats) { s.Stage = "analyze" })
 	idx.analyzeAfterRun(ctx, rootPath)
+	// VACUUM churn-таблиц после ANALYZE (change reduce-incremental-update-
+	// dead-tuples): глобальные перевставки спек-рёбер оставляют мёртвые
+	// кортежи на каждом прогоне, а порог autovacuum превышается лишь через
+	// 3–4 прогона. Статус прогона уже зафиксирован — ошибка только
+	// предупреждение.
+	collector.Add(func(s *model.ScanStats) { s.Stage = "vacuum" })
+	idx.vacuumAfterRun(ctx, rootPath, stats)
 	finalizeDone := time.Now()
 
 	stats.FinalizingMs = finalizeDone.Sub(postProcessDone).Milliseconds()
@@ -234,6 +259,28 @@ func (idx *Indexer) analyzeAfterRun(ctx context.Context, rootPath string) {
 	if err := idx.db.AnalyzeCodebaseTables(ctx); err != nil {
 		idx.logError(rootPath, "ANALYZE warning: %v", err)
 	}
+}
+
+// vacuumAfterRun выполняет VACUUM (ANALYZE) churn-таблиц после ANALYZE (change
+// reduce-incremental-update-dead-tuples): relations чистится явно, так как
+// порог autovacuum (0.2 × reltuples) на FA-масштабе — это 3–4 прогона
+// накопления по миллиону мёртвых кортежей. Отменённый контекст пропускает
+// этап (autovacuum догонит), ошибка — только предупреждение: статус прогона
+// зафиксирован до шага. Длительность входит в FinalizingMs и отдельно
+// фиксируется в VacuumMs и в лог индексатора (печать в консоль разрывала бы
+// строку прогресса).
+func (idx *Indexer) vacuumAfterRun(ctx context.Context, rootPath string, stats *model.ScanStats) {
+	if ctx.Err() != nil {
+		return
+	}
+	start := time.Now()
+	err := idx.db.VacuumChurnTables(ctx)
+	stats.VacuumMs = time.Since(start).Milliseconds()
+	if err != nil {
+		idx.logError(rootPath, "VACUUM warning: %v", err)
+		return
+	}
+	idx.errorLogger.Printf("VACUUM churn tables: elapsed_ms=%d", stats.VacuumMs)
 }
 
 func (idx *Indexer) UpdateCtx(ctx context.Context, rootPath string, onlyModified bool, parallel int) (*model.ScanStats, error) {

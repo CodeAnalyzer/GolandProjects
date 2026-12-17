@@ -354,7 +354,7 @@ func buildToolRegistry(db *store.DB) map[string]registeredTool {
 		"codebase_health": {
 			Definition: toolDefinition{
 				Name:        "codebase_health",
-				Description: "Check whether the CodeBase index database is connected and ready to serve queries. Returns status and DB connection info. Use before running queries if you are unsure whether the index is available.",
+				Description: "Check whether the CodeBase index database is connected and ready to serve queries. Returns status, DB connection info, and two informational sections: storage (dead tuples and autovacuum threshold fill for churn tables such as relations) and stats_epoch (server start time, last stats reset, unclean restart flag). Use before running queries if you are unsure whether the index is available.",
 				InputSchema: objectSchema(map[string]interface{}{}),
 			},
 			Handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {

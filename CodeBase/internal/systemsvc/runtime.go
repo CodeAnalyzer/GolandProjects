@@ -24,6 +24,12 @@ type HealthResult struct {
 	// LSARetrain — информационный статус фонового переобучения LSA-моделей;
 	// не влияет на Status readiness (design D7).
 	LSARetrain map[string]store.LSARetrainStatusInfo `json:"lsa_retrain,omitempty"`
+	// Storage и StatsEpoch — информационные секции (change
+	// reduce-incremental-update-dead-tuples): мёртвые кортежи/заполнение
+	// порога autovacuum churn-таблиц и эпоха статистики сервера. На Status
+	// readiness и exit code не влияют; ошибка запроса — поле error в секции.
+	Storage    *StorageSection    `json:"storage,omitempty"`
+	StatsEpoch *StatsEpochSection `json:"stats_epoch,omitempty"`
 }
 
 func ExecuteHealth(db *store.DB) (HealthResult, error) {
@@ -40,6 +46,9 @@ func ExecuteHealth(db *store.DB) (HealthResult, error) {
 	result.Checks = append(result.Checks, HealthCheck{Name: "database", Status: "ok"})
 	result.Checks = append(result.Checks, HealthCheck{Name: "schema", Status: "ok"})
 	result.LSARetrain = lsaRetrainStatuses(context.Background(), db)
+	// Информационные секции заполняются при любом исходе readiness.
+	result.Storage = storageSection(db)
+	result.StatsEpoch = statsEpochSection(db)
 
 	hasIndex, err := db.HasCompletedInit(context.Background())
 	if err != nil {

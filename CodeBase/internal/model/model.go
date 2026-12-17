@@ -486,7 +486,8 @@ type ScanStats struct {
 	PrepPathsMs int64 // нормализация относительных путей: канонизация --files + backfill rel_path (update only)
 
 	// Тайминги завершения прогона (change progress-phase-sectioning).
-	FinalizingMs  int64 // фаза финализации: фиксация scan run + ANALYZE
+	FinalizingMs  int64 // фаза финализации: фиксация scan run + ANALYZE + VACUUM churn-таблиц
+	VacuumMs      int64 // длительность VACUUM (ANALYZE) churn-таблиц — входит в FinalizingMs, отдельного тайминга верхнего уровня нет (change reduce-incremental-update-dead-tuples)
 	TotalMs       int64 // длительность прогона: старт (баннер) → завершение финализации
 	UnaccountedMs int64 // TotalMs минус сумма таймингов верхнего уровня
 

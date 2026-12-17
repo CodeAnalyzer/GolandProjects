@@ -67,18 +67,67 @@ func (db *DB) LoadAllSpecCodeMentions(ctx context.Context) ([]*model.SpecCodeMen
 	return result, rows.Err()
 }
 
+// specReferenceRelationsPredicate — общий предикат рёбер references_code от
+// spec-сущностей. Удаление, подсчёт и потоковая загрузка множества для
+// сравнения (change reduce-incremental-update-dead-tuples) обязаны выбирать
+// одно и то же множество, поэтому предикат един для всех трёх операций.
+const specReferenceRelationsPredicate = "relation_type = 'references_code'" +
+	" AND source_type IN ('spec_capability', 'spec_requirement', 'spec_scenario', 'spec_usecase')"
+
 // DeleteSpecReferenceRelations удаляет все relations с type='references_code'
 // где source_type начинается с 'spec_'.
 func (db *DB) DeleteSpecReferenceRelations(ctx context.Context) error {
-	_, err := db.ExecContext(ctx, `
-		DELETE FROM relations
-		WHERE relation_type = 'references_code'
-		AND source_type IN ('spec_capability', 'spec_requirement', 'spec_scenario', 'spec_usecase')
-	`)
+	_, err := db.ExecContext(ctx, "DELETE FROM relations WHERE "+specReferenceRelationsPredicate)
 	if err != nil {
 		return fmt.Errorf("delete spec references_code relations: %w", err)
 	}
 	return nil
+}
+
+// CountSpecReferenceRelations возвращает число рёбер references_code от
+// spec-сущностей — быстрый path сравнения производного множества с БД перед
+// загрузкой самих рёбер. Скорость зависит от visibility map (index-only
+// только после VACUUM), поэтому временем не контрактруется.
+func (db *DB) CountSpecReferenceRelations(ctx context.Context) (int64, error) {
+	var n int64
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM relations WHERE "+specReferenceRelationsPredicate).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count spec references_code relations: %w", err)
+	}
+	return n, nil
+}
+
+// SpecReferenceRelationRow — ребро references_code в канонической форме:
+// пять колонок, которые пишет COPY (relation_type и confidence фиксированы).
+type SpecReferenceRelationRow struct {
+	SourceType string
+	SourceID   int64
+	TargetType string
+	TargetID   int64
+	LineNumber int
+}
+
+// StreamSpecReferenceRelations потоково передаёт каждое ребро references_code
+// от spec-сущностей в fn. Без ORDER BY: потребитель считает не зависящий от
+// порядка хеш, а сортировка миллиона строк стоила бы дороже самого чтения.
+// Ошибка fn останавливает поток и возвращается.
+func (db *DB) StreamSpecReferenceRelations(ctx context.Context, fn func(SpecReferenceRelationRow) error) error {
+	rows, err := db.QueryContext(ctx, `
+		SELECT source_type, source_id, target_type, target_id, line_number
+		FROM relations WHERE `+specReferenceRelationsPredicate)
+	if err != nil {
+		return fmt.Errorf("stream spec references_code relations: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r SpecReferenceRelationRow
+		if err := rows.Scan(&r.SourceType, &r.SourceID, &r.TargetType, &r.TargetID, &r.LineNumber); err != nil {
+			return fmt.Errorf("stream spec references_code relations: %w", err)
+		}
+		if err := fn(r); err != nil {
+			return fmt.Errorf("stream spec references_code relations: %w", err)
+		}
+	}
+	return rows.Err()
 }
 
 // normalizeLookupNames приводит имена к нижнему регистру, триммит и убирает дубли.

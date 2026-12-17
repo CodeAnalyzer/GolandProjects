@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/codebase/internal/model"
@@ -24,9 +25,10 @@ func (idx *Indexer) postProcessSpecCodeMentions(ctx context.Context, collector *
 		collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
 		return
 	}
-	if len(mentions) == 0 {
-		return
-	}
+	// Ранний выход при пустых mentions убран (change reduce-incremental-
+	// update-dead-tuples): без спек производное множество пусто, и оставшиеся
+	// в БД рёбра references_code должны быть удалены — иначе после удаления
+	// всех spec-файлов они оставались бы навсегда.
 
 	// 1. Группируем упоминания по scope файла спеки (продукт, ветка; 0 = не
 	// определён): одно имя может резолвиться по-разному для спек разных
@@ -51,10 +53,29 @@ func (idx *Indexer) postProcessSpecCodeMentions(ctx context.Context, collector *
 	// 3. Строим relations
 	relations := buildSpecMentionRelations(mentions, lookups)
 
+	// Идемпотентность по содержимому (change reduce-incremental-update-dead-tuples):
+	// при совпадении производного множества с находящимся в БД DELETE и COPY
+	// не выполняются — прогон без изменений спек не оставляет мёртвых кортежей
+	// (на FA-масштабе перевставка стоила ~1.06 млн dead и 1.25 ГБ WAL за прогон).
+	unchanged, err := idx.specReferencesUnchanged(ctx, relations)
+	if err != nil {
+		idx.logError("<post-processing>", "Error comparing spec references_code relations: %v", err)
+		collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
+		return
+	}
+	if unchanged {
+		collector.SubstageNote("spec-mentions", fmt.Sprintf("references_code unchanged (%d rows)", len(relations)))
+		return
+	}
+
 	// 4. Удаляем старые references_code relations от spec-сущностей
 	if err := idx.db.DeleteSpecReferenceRelations(ctx); err != nil {
 		idx.logError("<post-processing>", "Error deleting old spec references_code relations: %v", err)
 		collector.Add(func(stats *model.ScanStats) { stats.Errors++ })
+		return
+	}
+	// Производное множество пусто (спек не осталось) — только удаление.
+	if len(relations) == 0 {
 		return
 	}
 
@@ -64,6 +85,127 @@ func (idx *Indexer) postProcessSpecCodeMentions(ctx context.Context, collector *
 		return
 	}
 	collector.Add(func(stats *model.ScanStats) { mergeScanStats(stats, localStats) })
+}
+
+// specReferencesUnchanged сравнивает производное множество рёбер
+// references_code с фактически находящимся в БД: быстрый path по счётчику,
+// при равенстве — не зависящий от порядка хеш обоих множеств. Опирается на
+// состояние БД, а не на сохранённый признак, поэтому после прерванного
+// прогона (удалили — не вставили) или полной пересборки первый же прогон
+// приводит множество к производному.
+func (idx *Indexer) specReferencesUnchanged(ctx context.Context, relations []*model.Relation) (bool, error) {
+	nDB, err := idx.db.CountSpecReferenceRelations(ctx)
+	if err != nil {
+		return false, err
+	}
+	if nDB != int64(len(relations)) {
+		return false, nil
+	}
+	var dbHash, derivedHash specRelationSetHasher
+	if err := idx.db.StreamSpecReferenceRelations(ctx, func(r store.SpecReferenceRelationRow) error {
+		dbHash.Add(r.SourceType, r.SourceID, r.TargetType, r.TargetID, r.LineNumber)
+		return nil
+	}); err != nil {
+		return false, err
+	}
+	for _, r := range relations {
+		derivedHash.Add(r.SourceType, r.SourceID, r.TargetType, r.TargetID, r.LineNumber)
+	}
+	return dbHash == derivedHash, nil
+}
+
+// specRelationSetHasher — не зависящий от порядка хеш множества рёбер: XOR
+// 64-битных FNV-1a по канонической строке ребра (пять колонок COPY:
+// source_type|source_id|target_type|target_id|line_number; relation_type и
+// confidence фиксированы). Обе стороны — производное множество и множество
+// из БД — считаются в Go из одинаковых строк, поэтому SQL-стороне не нужен
+// ORDER BY; коллизия при различающихся множествах ~2⁻⁶⁴ на элемент поверх
+// сравнения счётчика.
+type specRelationSetHasher struct {
+	sum uint64
+}
+
+// Add считает FNV-1a по частям канонической строки — без промежуточной
+// строки и аллокаций (на FA-масштабе ~2 млн рёбер за сравнение).
+func (h *specRelationSetHasher) Add(sourceType string, sourceID int64, targetType string, targetID int64, line int) {
+	f := fnv64OffsetBasis
+	f = fnv1a64String(f, sourceType)
+	f = fnv1a64Byte(f, '|')
+	f = fnv1a64Int(f, sourceID)
+	f = fnv1a64Byte(f, '|')
+	f = fnv1a64String(f, targetType)
+	f = fnv1a64Byte(f, '|')
+	f = fnv1a64Int(f, targetID)
+	f = fnv1a64Byte(f, '|')
+	f = fnv1a64Int(f, int64(line))
+	h.sum ^= f
+}
+
+// specRelationKey — каноническая строка ребра: эталон формы для Add
+// (эквивалентность закреплена unit-тестом) и документация контракта.
+func specRelationKey(sourceType string, sourceID int64, targetType string, targetID int64, line int) string {
+	var b []byte
+	b = append(b, sourceType...)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, sourceID, 10)
+	b = append(b, '|')
+	b = append(b, targetType...)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, targetID, 10)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, int64(line), 10)
+	return string(b)
+}
+
+// FNV-1a 64.
+const (
+	fnv64OffsetBasis = uint64(14695981039346656037)
+	fnv64Prime       = uint64(1099511628211)
+)
+
+func fnv1a64Byte(h uint64, b byte) uint64 {
+	h ^= uint64(b)
+	return h * fnv64Prime
+}
+
+func fnv1a64String(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h = fnv1a64Byte(h, s[i])
+	}
+	return h
+}
+
+// fnv1a64Int — десятичное представление strconv.AppendInt (знак «-» для
+// отрицательных), цифры в стековом буфере.
+func fnv1a64Int(h uint64, v int64) uint64 {
+	var buf [20]byte
+	i := len(buf)
+	u := uint64(v)
+	neg := v < 0
+	if neg {
+		u = -u
+	}
+	if u == 0 {
+		return fnv1a64Byte(h, '0')
+	}
+	for u > 0 {
+		i--
+		buf[i] = byte('0' + u%10)
+		u /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	for _, b := range buf[i:] {
+		h = fnv1a64Byte(h, b)
+	}
+	return h
+}
+
+// fnv1a64 — эталонная реализация по целой строке (для тестов эквивалентности).
+func fnv1a64(s string) uint64 {
+	return fnv1a64String(fnv64OffsetBasis, s)
 }
 
 // specMentionScope — ключ группы упоминаний: (продукт, ветка) файла спеки.

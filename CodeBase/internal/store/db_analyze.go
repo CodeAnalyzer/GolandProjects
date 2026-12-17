@@ -11,6 +11,11 @@ import (
 // и FTS/trgm/веточные запросы деградируют после больших update. Список —
 // константа; расширение тривиально. Аналитические таблицы (rti_*/trc_*) не
 // входят: их статистику обновляют свои store-методы после массовых удалений.
+//
+// relations НЕ входит (change reduce-incremental-update-dead-tuples):
+// churn-таблица чистится явным VACUUM (ANALYZE) в финализации — VacuumChurnTables
+// — и анализируется в его составе по очищенной таблице (без мёртвых кортежей
+// перевставки), а не по накопившемуся churn'у.
 var analyzeCodebaseTablesList = []string{
 	"files",
 	"symbols",
@@ -19,7 +24,6 @@ var analyzeCodebaseTablesList = []string{
 	"sql_columns",
 	"sql_index_definitions",
 	"query_fragments",
-	"relations",
 	"api_contracts",
 	"spec_capabilities",
 	"spec_requirements",
@@ -32,9 +36,8 @@ var analyzeCodebaseTablesList = []string{
 // таблиц кодовой базы. Вызов обязан идти после фиксации итога прогона
 // (UpdateScanRun) и вне транзакций индексации: ошибка трактуется
 // вызывающей стороной как предупреждение, статус прогона не меняется
-// (идиома «VACUUM ANALYZE после массового удаления» из RTI/TRC-store,
-// без VACUUM: мёртвые кортежи — зона autovacuum, планировщику достаточно
-// ANALYZE). Read-only путь (query-команды) метод не вызывает.
+// (идиома «VACUUM ANALYZE после массового удаления» из RTI/TRC-store).
+// Read-only путь (query-команды) метод не вызывает.
 func (db *DB) AnalyzeCodebaseTables(ctx context.Context) error {
 	_, err := db.ExecContext(ctx, "ANALYZE "+strings.Join(analyzeCodebaseTablesList, ", "))
 	return err
