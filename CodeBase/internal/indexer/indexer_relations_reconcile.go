@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/codebase/internal/store"
 )
 
 // relationsReconcileResult — счётчики и тайминги этапа согласования графа
@@ -21,6 +23,10 @@ type relationsReconcileResult struct {
 	RemapMs            int64            // время под-шага remap
 	UnresolvedMs       int64            // время под-шага удаления неустранимых
 	ElapsedMs          int64
+	// TouchedNames — «kind=n, ...» имён сущностей старых поколений (change
+	// spec-mentions-incremental-resolve): затронутые имена для S₃
+	// fallback-kind'ов следующей пост-обработки упоминаний.
+	TouchedNames string
 }
 
 func reconcileCounterTotal(counts map[string]int64) int64 {
@@ -71,6 +77,9 @@ func (idx *Indexer) logReconcileResult(label string, result *relationsReconcileR
 	if len(result.DeletedUnresolved) > 0 {
 		fmt.Fprintf(&sb, "\n  deleted_unresolved by target_type: %s", formatReconcileCounters(result.DeletedUnresolved))
 	}
+	if result.TouchedNames != "" {
+		fmt.Fprintf(&sb, "\n  touched_names by kind: %s", result.TouchedNames)
+	}
 	idx.errorLogger.Print(sb.String())
 }
 
@@ -107,6 +116,10 @@ func (idx *Indexer) reconcileRelations(ctx context.Context, modifiedPaths []stri
 	if len(oldIDs) == 0 {
 		return result, nil
 	}
+	// Имена сущностей старых поколений — пока старые rows живы (удаляются
+	// stale-files после этого этапа): затронутые имена для пост-обработки
+	// упоминаний (change spec-mentions-incremental-resolve, задача 2.3).
+	oldNames := idx.collectOldGenerationNames(ctx, oldIDs, result)
 
 	purgeStart := time.Now()
 	purged, err := idx.db.PurgeRelationSourcesByFileIDs(ctx, oldIDs)
@@ -123,13 +136,35 @@ func (idx *Indexer) reconcileRelations(ctx context.Context, modifiedPaths []stri
 		return result, err
 	}
 	unresolvedStart := time.Now()
-	unresolved, err := idx.db.DeleteUnresolvedRelationTargets(ctx, oldIDs)
+	// Вариант с RETURNING: источники удалённых references_code-рёбер
+	// (цель исчезла) передаются пост-обработке упоминаний — правило 4
+	// precise-слоя (задача 2.4). Счётчики те же, что у DeleteUnresolvedRelationTargets.
+	unresolved, deletedRefs, err := idx.db.DeleteUnresolvedRelationTargetsReturning(ctx, oldIDs)
 	result.UnresolvedMs = time.Since(unresolvedStart).Milliseconds()
 	result.DeletedUnresolved = unresolved
 	if err != nil {
 		return result, err
 	}
+	idx.recordReconcileForSpecMentions(oldIDs, oldNames, deletedRefs)
 	return result, nil
+}
+
+// collectOldGenerationNames собирает имена сущностей старых поколений до их
+// удаления. Ошибка — не лог и продолжение, а полный резолв прогона
+// (markSpecMentionsFull): неполные имена сделали бы S₃ fallback-kind'ов
+// неполным, а all-or-nothing требует либо полного состояния, либо полного
+// пути (ревью M2). nil при ошибке или отсутствии имён.
+func (idx *Indexer) collectOldGenerationNames(ctx context.Context, oldIDs []int64, result *relationsReconcileResult) *store.EntityNames {
+	names, err := idx.db.EntityNamesByFileIDs(ctx, oldIDs)
+	if err != nil {
+		idx.logError("<reconcile>", "Error collecting old generation entity names: %v", err)
+		idx.markSpecMentionsFull("old generation names unavailable")
+		return nil
+	}
+	if names != nil && !names.IsEmpty() {
+		result.TouchedNames = names.Summary()
+	}
+	return names
 }
 
 // reconcileStaleFileGenerations — safety-net аварийного окна «reconcile →
@@ -155,6 +190,15 @@ func (idx *Indexer) reconcileStaleFileGenerations(ctx context.Context, rootPath 
 		paths = append(paths, path)
 		oldIDs = append(oldIDs, ids...)
 	}
+	if len(oldIDs) == 0 {
+		return
+	}
+
+	// Побочные эффекты safety-net для пост-обработки упоминаний — те же,
+	// что у основного reconcile (задачи 2.3/2.4): имена старых поколений
+	// до удаления строк и источники удалённых references_code-рёбер.
+	sideEffects := &relationsReconcileResult{}
+	oldNames := idx.collectOldGenerationNames(ctx, oldIDs, sideEffects)
 
 	purgeStart := time.Now()
 	purged, err := idx.db.PurgeRelationSourcesByFileIDs(ctx, oldIDs)
@@ -171,12 +215,13 @@ func (idx *Indexer) reconcileStaleFileGenerations(ctx context.Context, rootPath 
 		return
 	}
 	unresolvedStart := time.Now()
-	unresolved, err := idx.db.DeleteUnresolvedRelationTargets(ctx, oldIDs)
+	unresolved, deletedRefs, err := idx.db.DeleteUnresolvedRelationTargetsReturning(ctx, oldIDs)
 	unresolvedMs := time.Since(unresolvedStart).Milliseconds()
 	if err != nil {
 		idx.logError(rootPath, "Relations safety-net: error deleting unresolved targets: %v", err)
 		return
 	}
+	idx.recordReconcileForSpecMentions(oldIDs, oldNames, deletedRefs)
 	if err := idx.db.DeleteFilesByPathsExcept(ctx, paths, keepIDs); err != nil {
 		idx.logError(rootPath, "Relations safety-net: error deleting stale file rows: %v", err)
 		return
@@ -190,6 +235,7 @@ func (idx *Indexer) reconcileStaleFileGenerations(ctx context.Context, rootPath 
 		PurgeMs:            purgeMs,
 		RemapMs:            remapMs,
 		UnresolvedMs:       unresolvedMs,
+		TouchedNames:       sideEffects.TouchedNames,
 		ElapsedMs:          time.Since(stageStart).Milliseconds(),
 	}
 	idx.errorLogger.Printf("Relations safety-net: stale_paths=%d removed_file_rows=%d", len(paths), len(oldIDs))

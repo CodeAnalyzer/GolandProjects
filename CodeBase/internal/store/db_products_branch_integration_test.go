@@ -4,6 +4,7 @@ package store_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -264,14 +265,16 @@ func TestBackfillFilesFromSources(t *testing.T) {
 	plainFile := insertFile(filepath.Join(plainDir, "B.sql"), nil)
 	neighborFile := insertFile(filepath.Join(neighborDir, "C.sql"), nil)
 
-	updated, err := db.BackfillFilesFromSources(ctx, []store.FileSourceBinding{
+	changed, err := db.BackfillFilesFromSources(ctx, []store.FileSourceBinding{
 		{Path: filepath.ToSlash(srcDir), ProductID: productID, BranchID: branchID},
 	})
 	if err != nil {
 		t.Fatalf("backfill: %v", err)
 	}
-	if updated != 1 {
-		t.Fatalf("backfill updated %d rows, want 1", updated)
+	// RETURNING id (change spec-mentions-incremental-resolve, задача 2.5):
+	// возвращаются только изменённые строки.
+	if len(changed) != 1 || changed[0] != srcFile {
+		t.Fatalf("backfill changed ids = %v, want [%d] (только srcFile)", changed, srcFile)
 	}
 
 	assertBound := func(id int64, wantProduct, wantBranch int64) {
@@ -288,8 +291,67 @@ func TestBackfillFilesFromSources(t *testing.T) {
 	assertBound(plainFile, 0, 0)
 	assertBound(neighborFile, 0, 0) // граница префикса — разделитель, «...11017extra» не матчится
 
-	// Повторный запуск идемпотентен (0 изменений).
-	if n, err := db.BackfillFilesFromSources(ctx, []store.FileSourceBinding{{Path: filepath.ToSlash(srcDir), ProductID: productID, BranchID: branchID}}); err != nil || n != 0 {
-		t.Fatalf("second backfill: n=%d err=%v, want 0 nil", n, err)
+	// Повторный запуск идемпотентен (0 изменений, пустой список id).
+	if again, err := db.BackfillFilesFromSources(ctx, []store.FileSourceBinding{{Path: filepath.ToSlash(srcDir), ProductID: productID, BranchID: branchID}}); err != nil || len(again) != 0 {
+		t.Fatalf("second backfill: ids=%v err=%v, want [] nil", again, err)
+	}
+}
+
+// TestBackfillFilesFromSources_SpecFileClassification (задача 2.5): в списке
+// реатрибутированных id spec-файл распознаётся SpecFileIDsAmong — discovery
+// относит его источники к S₁, остальные файлы — к кандидатам precise-слоя.
+func TestBackfillFilesFromSources_SpecFileClassification(t *testing.T) {
+	db := testutil.Open(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "fa-cards")
+	if err := os.MkdirAll(filepath.Join(srcDir, "openspec", "specs", "demo"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	scanID, err := db.CreateScanRun(ctx, root)
+	if err != nil {
+		t.Fatalf("CreateScanRun: %v", err)
+	}
+	insert := func(path string) int64 {
+		t.Helper()
+		var id int64
+		if err := db.QueryRow(`INSERT INTO files (scan_run_id, path, rel_path, extension, hash_sha256, modified_at) VALUES ($1, $2, $2, 'x', 'h', NOW()) RETURNING id`, scanID, filepath.ToSlash(path)).Scan(&id); err != nil {
+			t.Fatalf("insert %s: %v", path, err)
+		}
+		return id
+	}
+	codeFile := insert(filepath.Join(srcDir, "Proc.sql"))
+	specFile := insert(filepath.Join(srcDir, "openspec", "specs", "demo", "spec.md"))
+	var cfgID int64
+	if err := db.QueryRow(`INSERT INTO spec_configs (file_id, product_name) VALUES ($1, 'p') RETURNING id`, specFile).Scan(&cfgID); err != nil {
+		t.Fatalf("insert config: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO spec_capabilities (file_id, spec_config_id, capability_name) VALUES ($1, $2, 'demo')`, specFile, cfgID); err != nil {
+		t.Fatalf("insert capability: %v", err)
+	}
+
+	changed, err := func() ([]int64, error) {
+		productID, err := db.GetOrCreateDSProductIDByName(ctx, "fa-cards")
+		if err != nil {
+			t.Fatalf("product: %v", err)
+		}
+		branchID, err := db.UpsertDSProductBranch(ctx, productID, "develop", "develop", filepath.ToSlash(srcDir), "sha", time.Now())
+		if err != nil {
+			t.Fatalf("branch: %v", err)
+		}
+		return db.BackfillFilesFromSources(ctx, []store.FileSourceBinding{{Path: filepath.ToSlash(srcDir), ProductID: productID, BranchID: branchID}})
+	}()
+	if err != nil {
+		t.Fatalf("backfill: %v", err)
+	}
+	if len(changed) != 2 {
+		t.Fatalf("changed = %v, want 2 ids", changed)
+	}
+	specIDs, err := db.SpecFileIDsAmong(ctx, changed)
+	if err != nil {
+		t.Fatalf("SpecFileIDsAmong: %v", err)
+	}
+	if len(specIDs) != 1 || specIDs[0] != specFile {
+		t.Fatalf("spec files among changed = %v, want [%d] (кода-файл %d не spec)", specIDs, specFile, codeFile)
 	}
 }

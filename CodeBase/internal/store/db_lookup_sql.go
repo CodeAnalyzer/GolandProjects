@@ -40,22 +40,14 @@ func (db *DB) FindLatestSQLProcedureIDsByNames(ctx context.Context, procNames []
 	rows, err := db.QueryContext(ctx, `
 		SELECT DISTINCT ON (proc_key) proc_key, id
 		FROM (
-			SELECT LOWER(p.proc_name) AS proc_key, p.id AS id,
-			       (NOT f.is_generated) AS not_generated,
-			       COALESCE(f.ds_product_branch_id = $3, FALSE) AS branch_match,
-			       COALESCE(f.ds_product_id = $2, FALSE) AS product_match,
-			       COALESCE(br.is_default, FALSE) AS default_branch
+			SELECT LOWER(p.proc_name) AS proc_key, p.id AS id, `+buildLookupPriority("f", "br", "$2", "$3").Cols+`
 			FROM sql_procedures p
 			JOIN files f ON f.id = p.file_id
 			LEFT JOIN ds_products_branch br ON br.id = f.ds_product_branch_id
 			WHERE LOWER(p.proc_name) = ANY($1)
-			  AND (
-				    ($3 <> 0 AND f.ds_product_branch_id = $3)
-				 OR (f.ds_product_id = $2 AND (br.id IS NULL OR br.is_default))
-				 OR ($2 = 0 OR COALESCE(f.ds_product_id, 0) <> $2)
-			  )
+			  AND `+buildLookupPriority("f", "br", "$2", "$3").Filter+`
 		) AS procedures
-		ORDER BY proc_key, not_generated DESC, branch_match DESC, product_match DESC, default_branch DESC, id DESC
+		ORDER BY proc_key, `+buildLookupPriority("f", "br", "$2", "$3").Order+`
 	`, pq.Array(normalized), scope.ProductID, scope.BranchID)
 	if err != nil {
 		return nil, err
@@ -137,22 +129,14 @@ func (db *DB) FindLatestSQLTableIDsByNames(ctx context.Context, tableNames []str
 	rows, err := db.QueryContext(ctx, `
 		SELECT DISTINCT ON (table_key) table_key, id
 		FROM (
-			SELECT LOWER(t.table_name) AS table_key, t.id AS id,
-			       (NOT f.is_generated) AS not_generated,
-			       COALESCE(f.ds_product_branch_id = $3, FALSE) AS branch_match,
-			       COALESCE(f.ds_product_id = $2, FALSE) AS product_match,
-			       COALESCE(br.is_default, FALSE) AS default_branch
+			SELECT LOWER(t.table_name) AS table_key, t.id AS id, `+buildLookupPriority("f", "br", "$2", "$3").Cols+`
 			FROM sql_tables t
 			JOIN files f ON f.id = t.file_id
 			LEFT JOIN ds_products_branch br ON br.id = f.ds_product_branch_id
 			WHERE LOWER(t.table_name) = ANY($1)
-			  AND (
-				    ($3 <> 0 AND f.ds_product_branch_id = $3)
-				 OR (f.ds_product_id = $2 AND (br.id IS NULL OR br.is_default))
-				 OR ($2 = 0 OR COALESCE(f.ds_product_id, 0) <> $2)
-			  )
+			  AND `+buildLookupPriority("f", "br", "$2", "$3").Filter+`
 		) AS tables
-		ORDER BY table_key, not_generated DESC, branch_match DESC, product_match DESC, default_branch DESC, id DESC
+		ORDER BY table_key, `+buildLookupPriority("f", "br", "$2", "$3").Order+`
 	`, pq.Array(normalized), scope.ProductID, scope.BranchID)
 	if err != nil {
 		return nil, err

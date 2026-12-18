@@ -63,6 +63,10 @@ func countMentionRelations(t *testing.T, idx *Indexer, targetType string, target
 // упоминаний: report → report_forms, event/api_table → api_contracts,
 // .pas-фолбэк → dfm_forms, unknown second-chance → sql_procedures,
 // и идемпотентность повторного запуска.
+//
+// Change spec-mentions-incremental-resolve (задача 3.6): стадия вызывается
+// без состояния прогона → полный резолв S = ALL (design D1), fixed source_id
+// без строки capability по-прежнему резолвится; ожидания не изменились.
 func TestSpecMentionPostProcessing_NewKinds(t *testing.T) {
 	db := testutil.Open(t)
 	idx := &Indexer{

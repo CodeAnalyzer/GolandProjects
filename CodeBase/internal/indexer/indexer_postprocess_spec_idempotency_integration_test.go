@@ -35,6 +35,13 @@ func relationXmin(t *testing.T, idx *Indexer, targetType string, targetID int64)
 // удаляются» (change reduce-incremental-update-dead-tuples). Постпроцессор
 // вызывается изолированно, без общего update: остальные глобальные семейства
 // рёбер перевставляются как прежде и критерием не являются.
+//
+// Change spec-mentions-incremental-resolve (задача 3.6): фикстура вызывает
+// стадию без состояния прогона (idx.specMentions = nil) — стадия выполняет
+// полный резолв S = ALL (design D1: «вне пайплайна — полный»), поэтому
+// «висячий» source_id = 5 без строки spec_capabilities по-прежнему
+// резолвится, а ожидания по рёбрам не изменились. Инкрементальный путь
+// покрыт TestSpecMentions_* (indexer_spec_mentions_stage_integration_test.go).
 func TestSpecReferenceReinsert_Idempotent(t *testing.T) {
 	db := testutil.Open(t)
 	idx := &Indexer{

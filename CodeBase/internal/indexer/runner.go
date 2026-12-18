@@ -95,6 +95,16 @@ func (idx *Indexer) runInitPipeline(ctx context.Context, rootPath string, parall
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scan run: %w", err)
 	}
+	// Состояние прогона для инкрементальной пост-обработки упоминаний —
+	// до discovery/safety-net/walk, которые его заполняют. Init (и полная
+	// пересборка через runInitPipeline) идёт полным путём: все файлы корпуса
+	// — «затронутые», инкремент стоил бы как полный (design D1/D2, ревью S1).
+	idx.beginSpecMentionsRun(scanRunID)
+	idx.markSpecMentionsFull("init")
+	// Отменённый выход из пайплайна до финализации (ранний возврат с
+	// ошибкой) снимает признак прогона, не изменившего БД (D8); после
+	// finalizeRun — идемпотентный noop.
+	defer idx.clearSpecMentionsPendingOnCanceledExit(ctx, scanRunID, collector)
 	prepMiscDone := time.Now()
 
 	// Discovery git-источников до обхода файлов: префиксная карта нужна
@@ -177,6 +187,62 @@ errorLoopInit:
 	return idx.finalizeRun(ctx, rootPath, collector, scanRunID, &stats, prepStartedAt, postProcessDone)
 }
 
+// clearSpecMentionsPendingOnCanceledExit — отложенная защита признака
+// прогона при отменённом выходе из пайплайна (change
+// spec-mentions-incremental-resolve, D8): если пайплайн вернулся с
+// отменённым контекстом, не дойдя до финализации (ранний возврат с ошибкой
+// из prep-окна — discovery/load state), запись остаётся «running» с
+// pending = TRUE и заставила бы следующий прогон выполнить полный резолв.
+// Для прогона, не изменившего БД (specMentionsRunChangedNothing по счётчикам
+// collector'а и состоянию прогона), признак снимается свежим контекстом.
+// После finalizeRun, уже снявшего признак, — идемпотентный noop. Признаки
+// прочих прогонов не трогаются; ошибка — предупреждение (консервативный исход).
+func (idx *Indexer) clearSpecMentionsPendingOnCanceledExit(ctx context.Context, runID int64, collector *statsCollector) {
+	if ctx.Err() == nil {
+		return
+	}
+	var stats model.ScanStats
+	if collector != nil {
+		stats = collector.Snapshot()
+	}
+	if !idx.specMentionsRunChangedNothing(&stats) {
+		return
+	}
+	fresh, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cleared, err := idx.db.ClearSpecMentionsPendingForRun(fresh, runID)
+	if err != nil {
+		idx.logError("<spec-mentions>", "clear pending on canceled exit: %v", err)
+		return
+	}
+	if cleared {
+		idx.errorLogger.Printf("Spec mentions: run %d canceled before any change, pending marker cleared", runID)
+	}
+}
+
+// specMentionsRunChangedNothing — истинно, когда отменённый прогон не мог
+// изменить БД в частях, влияющих на references_code: ни один файл не
+// сохранён/переиндексирован/удалён (FilesAdded/Updated/Indexed/Deleted = 0),
+// discovery не менял default-ветку и привязки файлов, reconcile и safety-net
+// ничего не удаляли и не переносили (состояние прогона без побочных эффектов).
+// Тогда признак текущего прогона снимается при отмене (design D8); любое
+// сомнение (например, файл сохранён, но воркер не завершился — FilesUpdated
+// уже больше нуля) оставляет признак.
+func (idx *Indexer) specMentionsRunChangedNothing(stats *model.ScanStats) bool {
+	if stats.FilesIndexed != 0 || stats.FilesAdded != 0 || stats.FilesUpdated != 0 || stats.FilesDeleted != 0 {
+		return false
+	}
+	st := idx.specMentions
+	if st == nil {
+		return true
+	}
+	return !st.DefaultBranchChanged &&
+		len(st.ReattributedSpecFiles) == 0 &&
+		len(st.ReattributedCodeFiles) == 0 &&
+		len(st.OldGenerationIDs) == 0 &&
+		len(st.DeletedEdgeSources) == 0
+}
+
 // finalizeRun — фаза финализации прогона (change progress-phase-sectioning):
 // фиксация scan run и ANALYZE под строкой «finalizing», затем итоговые
 // тайминги (дизайн D6): FinalizingMs — интервал фазы, TotalMs — от старта
@@ -190,7 +256,8 @@ func (idx *Indexer) finalizeRun(ctx context.Context, rootPath string, collector 
 	// При отмене контекста используем свежий контекст для финализации scan_run,
 	// чтобы записать статус даже после Ctrl+C.
 	finalizeCtx := ctx
-	if ctx.Err() != nil {
+	canceled := ctx.Err() != nil
+	if canceled {
 		var cancel context.CancelFunc
 		finalizeCtx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -211,6 +278,18 @@ func (idx *Indexer) finalizeRun(ctx context.Context, rootPath string, collector 
 		Status:          status,
 	}); err != nil {
 		return nil, fmt.Errorf("failed to finalize scan run: %w", err)
+	}
+	// Отмена прогона, не изменившего БД (design D2/D8 change
+	// spec-mentions-incremental-resolve): признак текущего прогона снимается —
+	// полному резолву следующего прогона нет причины. Признаки прочих
+	// прогонов не трогаются. Ошибка — предупреждение: консервативный исход
+	// (признак остался) лишь дороже на один полный резолв.
+	if canceled && idx.specMentionsRunChangedNothing(stats) {
+		if cleared, err := idx.db.ClearSpecMentionsPendingForRun(finalizeCtx, scanRunID); err != nil {
+			idx.logError(rootPath, "spec-mentions: clear pending on canceled run: %v", err)
+		} else if cleared {
+			idx.errorLogger.Printf("Spec mentions: run %d canceled before any change, pending marker cleared", scanRunID)
+		}
 	}
 	// ANALYZE после успешного прогона (change optimize-query-search-
 	// bottlenecks): свежая статистика планировщика после массовых
@@ -327,6 +406,11 @@ func (idx *Indexer) UpdateScopedStartedAt(ctx context.Context, identityRoot stri
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scan run: %w", err)
 	}
+	idx.beginSpecMentionsRun(scanRunID)
+	// Ранний возврат с ошибкой до финализации (например, «failed to load
+	// previous file state: context canceled» в окне prep) — признак
+	// unchanged-прогона снимается здесь; после finalizeRun — noop (D8).
+	defer idx.clearSpecMentionsPendingOnCanceledExit(ctx, scanRunID, collector)
 	prepMiscDone := time.Now()
 
 	// Discovery git-источников до обхода файлов — всегда по identity-корню

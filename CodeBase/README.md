@@ -1802,7 +1802,9 @@ CodeBase/
 │       ├── db_lookup_retcode.go   # Lookup для ds_return_codes
 │       ├── db_lookup_spec.go      # Lookup для spec-сущностей
 │       ├── db_lookup_spec_deps.go # Lookup для deps/change_modifies/usecase-refs (capabilities, deltas, proposal-ссылки)
-│       ├── db_lookup_spec_mentions.go # Resolution code-mentions (references_code)
+│       ├── db_lookup_spec_mentions.go # Resolution code-mentions (references_code): lookup'ы, scoped load, замена рёбер по источникам
+│       ├── db_lookup_priority.go  # buildLookupPriority — общий SQL-фрагмент приоритета lookup'ов и precise-проверки
+│       ├── db_spec_mentions_incremental.go # Инкрементальный резолв: источники по файлам/прогонам, имена сущностей, precise-проверка
 │       ├── db_lookup_spec_profile.go  # Профиль продукта: загрузка/детект профиля, статистика конфига, иерархия capabilities
 │       ├── db_lookup_keys.go      # Lookup key builders (unified symbol index keys)
 │       ├── db_resolve_retcode.go  # ResolveRetCodeConstants — замена LOC_RETCODE_* на значения
@@ -1939,7 +1941,8 @@ CodeBase/
 
 - Поддерживается индексация markdown- и YAML-файлов из `openspec/` директорий финпродуктов.
 - Парсер `openspecmd` извлекает: capabilities (из `spec.md`), requirements (`### Requirement:`), scenarios (`#### Scenario:`), usecases (4 формата: `scenarios/`, `usecases/`, `business-processes/`, `specs/usecases/`), changes (активные + `archive/`), delta-секций (`## ADDED/MODIFIED/REMOVED Requirements`).
-- Упоминания кода извлекаются из Related code, inline-текстов требований/сценариев и delta-текстов; разрешаются в пост-обработке в relations `references_code` с приоритетом: не-генерируемый источник → тот же продукт, что и спека → стабильный tie-break (`id DESC`) — генерируемые копии (`UPLOAD`/`.t01`) не перехватывают покрытие канонических файлов.
+- Упоминания кода извлекаются из Related code, inline-текстов требований/сценариев и delta-текстов; разрешаются в пост-обработке в relations `references_code` с приоритетом (общий SQL-фрагмент `buildLookupPriority`): не-генерируемый источник → ветка scope файла спеки → продукт scope → default-ветка → `id DESC`; при заданном продукте кандидаты ограничены ярусами (ветка файла, default-ветка продукта, прочие продукты) — генерируемые копии (`UPLOAD`/`.t01`) и копии того же продукта в других ветках не перехватывают покрытие канонических файлов.
+- Резолв инкрементальный (build ≥ 1775): пересчитываются только затронутые источники spec-сущностей — spec-файлы прогона (и сменившие привязку), источники с упоминанием имён сущностей, которых коснулся прогон (precise-отбор «результат мог измениться» для single-winner kind'ов, simple — для api_table/method-фолбэка/unknown), источники рёбер, удалённых reconcile как unresolved. Замена — одна транзакция, при совпадении множества с БД (`unchanged`) записи нет. Полный резолв — `init`, смена default-ветки, запись предыдущего прогона с `scan_runs.spec_mentions_pending = TRUE` (после апгрейда все legacy-записи помечены — первый прогон полный; отмена прогона до изменения БД снимает признак своей записи). Заметка под-стадии: `affected sources=N/M, replaced (K rows)` / `unchanged` / `affected sources=0, untouched (N rows)` / `affected sources=ALL, full: pending run #id`.
 - Строятся relations: `depends_on_capability` (5 маркеров: markdown-ссылки, «Связан с доменами», inline-упоминания, cci:-хвост, sibling-резолв), `change_modifies` (из delta и proposal-извлечений).
 - Dual-write: spec-сущности дублируются в `symbols` для unified `query symbol`.
 - Полнотекстовый поиск: лексический слой (tsvector 'russian' + pg_trgm) + семантический слой (TF-IDF + LSA через gonum, k=512 (настраивается)). Модель пересчитывается при достижении порога изменённых capability и публикуется как новое поколение LSA (`lsa_generation`); предыдущее поколение удерживается для отката, устаревшие поколения удаляются. Активное поколение фиксируется в sidecar-state модели (`spec_lsa_state.json`).

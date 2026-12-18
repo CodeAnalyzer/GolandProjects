@@ -372,7 +372,7 @@ Pre-filter устанавливается в walker только при `--modif
 
 ### Requirement: Порядок постобработки
 
-Система SHALL выполнять постобработку после завершения индексации всех файлов. Сначала удаляются все `subscribes_to_event` relations (`DeleteSubscribesToEventRelations`), затем запускаются параллельные постпроцессоры: PAS-DFM links, SQL procedure call relations, callback event relations, retcode constants, fragment relations и spec-постпроцессор (резолв `spec_code_mentions` → `references_code`, построение `depends_on_capability`, иерархия capability, `change_modifies`; поведение — см. `indexing/openspec-parsing`). Если индексируемых спек нет, spec-постпроцессор удаляет оставшиеся в `relations` рёбра `references_code` от spec-сущностей (если они есть — производное множество пусто) и завершается, не мешая прочим постпроцессорам. Пересчёт LSA-модели полнотекстового слоя (см. `query/spec-search`) выполняется после завершения всех постпроцессоров, по порогу изменений.
+Система SHALL выполнять постобработку после завершения индексации всех файлов. Сначала удаляются все `subscribes_to_event` relations (`DeleteSubscribesToEventRelations`), затем запускаются параллельные постпроцессоры: PAS-DFM links, SQL procedure call relations, callback event relations, retcode constants, fragment relations и spec-постпроцессор (резолв `spec_code_mentions` → `references_code` только для затронутых источников, построение `depends_on_capability`, иерархия capability, `change_modifies`; поведение — см. `indexing/openspec-parsing`). Рёбра `references_code` источников spec-файлов, исчезнувших или сменивших поколение, удаляются этапом согласования графа до запуска постпроцессоров; отдельной глобальной зачистки семейства постпроцессор не выполняет и, когда затронутых источников нет, завершается без резолва, не мешая прочим постпроцессорам. Пересчёт LSA-модели полнотекстового слоя (см. `query/spec-search`) выполняется после завершения всех постпроцессоров, по порогу изменений.
 
 #### Scenario: Постобработка после update
 
@@ -383,10 +383,10 @@ Pre-filter устанавливается в walker только при `--modif
 
 #### Scenario: Спек в дереве отсутствует
 
-- **GIVEN** индексация проекта без openspec-корней
+- **GIVEN** индексация проекта без openspec-корней, ранее проиндексированные spec-файлы удалены из дерева
 - **WHEN** выполняется постобработка
 - **THEN** spec-постпроцессор не создаёт записей и не мешает прочим постпроцессорам
-- **AND** если в `relations` оставались рёбра `references_code` от spec-сущностей, они удалены
+- **AND** рёбра `references_code` от сущностей удалённых в этом прогоне spec-файлов удалены этапом согласования графа
 
 ### Requirement: Отмена pipeline
 

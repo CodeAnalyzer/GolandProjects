@@ -147,8 +147,8 @@ func TestBackfillFilesFromSources_LikePredicate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BackfillFilesFromSources: %v", err)
 	}
-	if n != int64(len(under)) {
-		t.Fatalf("backfilled = %d, want %d", n, len(under))
+	if len(n) != len(under) {
+		t.Fatalf("backfilled = %v, want %d ids", n, len(under))
 	}
 	for _, p := range under {
 		var pid, bid int64
@@ -178,8 +178,8 @@ func TestBackfillFilesFromSources_LikePredicate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BackfillFilesFromSources (backslash): %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("backfilled (backslash boundary) = %d, want 1", n)
+	if len(n) != 1 {
+		t.Fatalf("backfilled (backslash boundary) = %v, want 1 id", n)
 	}
 }
 

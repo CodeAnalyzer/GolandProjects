@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -199,6 +200,20 @@ func (idx *Indexer) discoverGitSources(ctx context.Context, rootPath string, det
 
 	bindings := make([]sourceEntry, 0, len(candidates))
 	discoveredProducts := make(map[int64]struct{})
+
+	// Продукты резолвятся до upsert'ов линий: снимок default-линий для
+	// обнаружения смены default-ветки (задача 2.6 change
+	// spec-mentions-incremental-resolve) берётся до любого upsert'a —
+	// UpsertDSProductBranch на path-конфликте сбрасывает is_default, и снимок
+	// после upsert'ов, но до SetDefaultBranch, отличал бы сброс от смены
+	// неверно. resolveDSProductID кэшируется — повторный резолв в цикле
+	// upsert'ов не ходит в БД.
+	type resolvedSource struct {
+		dir       string
+		src       *GitSource
+		productID int64
+	}
+	resolved := make([]resolvedSource, 0, len(candidates))
 	for i, dir := range candidates {
 		src := results[i]
 		if src == nil {
@@ -206,27 +221,41 @@ func (idx *Indexer) discoverGitSources(ctx context.Context, rootPath string, det
 			// эвристика по пути
 			continue
 		}
-
 		productID, err := idx.resolveDSProductID(ctx, src.Product)
 		if err != nil {
 			idx.logError(dir, "Source discovery product upsert: %v", err)
 			continue
 		}
-		branchID, err := idx.db.UpsertDSProductBranch(ctx, productID, src.BranchName, src.BranchKey, dir, src.CommitSHA, cutoff)
+		resolved = append(resolved, resolvedSource{dir: dir, src: src, productID: productID})
+		discoveredProducts[productID] = struct{}{}
+	}
+	snapshotProducts := int64SetKeys(discoveredProducts)
+	defaultsBefore, err := idx.db.DSProductBranchDefaults(ctx, snapshotProducts)
+	if err != nil {
+		idx.logError(rootPath, "Source discovery default snapshot: %v", err)
+		// Консервативно: без снимка смена default не обнаружить — прогон
+		// идёт полным резолвом (ревью M3), а не пропускает проверку.
+		idx.onDefaultSnapshotUnavailable(ctx, rootPath)
+		defaultsBefore = nil
+	}
+
+	upsertedProducts := make(map[int64]struct{}, len(resolved))
+	for _, rs := range resolved {
+		branchID, err := idx.db.UpsertDSProductBranch(ctx, rs.productID, rs.src.BranchName, rs.src.BranchKey, rs.dir, rs.src.CommitSHA, cutoff)
 		if err != nil {
-			idx.logError(dir, "Source discovery branch upsert: %v", err)
+			idx.logError(rs.dir, "Source discovery branch upsert: %v", err)
 			continue
 		}
-		discoveredProducts[productID] = struct{}{}
+		upsertedProducts[rs.productID] = struct{}{}
 		bindings = append(bindings, sourceEntry{
 			// Нормализация как в walker (filepath.ToSlash): пути файлов и
 			// префиксы источников в одной нотации.
 			FileSourceBinding: store.FileSourceBinding{
-				Path:      filepath.ToSlash(dir),
-				ProductID: productID,
+				Path:      filepath.ToSlash(rs.dir),
+				ProductID: rs.productID,
 				BranchID:  branchID,
 			},
-			ProductName: src.Product,
+			ProductName: rs.src.Product,
 		})
 	}
 
@@ -235,9 +264,25 @@ func (idx *Indexer) discoverGitSources(ctx context.Context, rootPath string, det
 	// метка, поставленная до upsertа строки default-ветки, была бы затёрта
 	// (develop-чекаут не обязан сортироваться первым среди каталогов
 	// продукта, побайтовый порядок: ...-ZAPK < ...-check-save-pti < ...-develop).
-	for productID := range discoveredProducts {
+	// Только продукты с успешной строкой линии (как до change): маркировка
+	// продукта, все upsert'ы которого упали, могла бы дать ложную «смену
+	// default» и лишний полный резолв (ревью M3).
+	for productID := range upsertedProducts {
 		if err := idx.db.SetDefaultBranch(ctx, productID, defaultBranch); err != nil {
 			idx.logError(rootPath, "Source discovery default mark: %v", err)
+		}
+	}
+	// Смена default-ветки продукта меняет приоритет кандидатов для всех имён:
+	// помечаем все прогоны незавершёнными — текущий прогон выполнит полный
+	// резолв references_code (design D2). Сравнение — по продуктам снимка;
+	// продукты с упавшими upsert'ами не менялись и сменой не считаются.
+	if defaultsBefore != nil {
+		defaultsAfter, err := idx.db.DSProductBranchDefaults(ctx, snapshotProducts)
+		if err != nil {
+			idx.logError(rootPath, "Source discovery default snapshot (after): %v", err)
+			idx.onDefaultSnapshotUnavailable(ctx, rootPath)
+		} else if defaultBranchesChanged(defaultsBefore, defaultsAfter) {
+			idx.onDefaultBranchesChanged(ctx, rootPath, defaultsBefore, defaultsAfter)
 		}
 	}
 
@@ -248,12 +293,14 @@ func (idx *Indexer) discoverGitSources(ctx context.Context, rootPath string, det
 		for i := range bindings {
 			backfill[i] = bindings[i].FileSourceBinding
 		}
-		if n, err := idx.db.BackfillFilesFromSources(ctx, backfill); err != nil {
+		changed, err := idx.db.BackfillFilesFromSources(ctx, backfill)
+		if err != nil {
 			idx.logError(rootPath, "Source discovery backfill: %v", err)
-		} else if n > 0 {
+		} else if len(changed) > 0 {
+			idx.recordReattributedFiles(ctx, changed)
 			// В лог, а не в консоль: вывод поверх кадров прогресс-репортера
 			// (\r-спиннер) разрывает строку прогресса.
-			idx.errorLogger.Printf("Source discovery: %d git sources, backfilled %d existing file rows", len(bindings), n)
+			idx.errorLogger.Printf("Source discovery: %d git sources, backfilled %d existing file rows", len(bindings), len(changed))
 		}
 	}
 	// Stage здесь НЕ сбрасываем: в update после discovery идут ещё prep-фазы
@@ -262,6 +309,103 @@ func (idx *Indexer) discoverGitSources(ctx context.Context, rootPath string, det
 	// walk делает вызывающий код (init — runner.go до обхода, update — после
 	// загрузки состояния), который всегда выставляет Stage = "".
 	return cutoff
+}
+
+// recordReattributedFiles делит реатрибутированные backfill'ом файлы на
+// spec-файлы (их источники входят в S₁ — scope упоминаний изменился) и
+// кода-файлы (их сущности — кандидаты precise-слоя) и передаёт в состояние
+// прогона (задача 2.5). Ошибка классификации — предупреждение: реатрибуция
+// без классификации означает лишь менее точное множество пересчёта.
+func (idx *Indexer) recordReattributedFiles(ctx context.Context, changed []int64) {
+	if idx.specMentions == nil {
+		return
+	}
+	specIDs, err := idx.db.SpecFileIDsAmong(ctx, changed)
+	if err != nil {
+		idx.logError("<source-discovery>", "Spec file classification of backfilled rows: %v", err)
+		return
+	}
+	specSet := make(map[int64]struct{}, len(specIDs))
+	for _, id := range specIDs {
+		specSet[id] = struct{}{}
+	}
+	for _, id := range changed {
+		if _, ok := specSet[id]; ok {
+			idx.specMentions.ReattributedSpecFiles = append(idx.specMentions.ReattributedSpecFiles, id)
+		} else {
+			idx.specMentions.ReattributedCodeFiles = append(idx.specMentions.ReattributedCodeFiles, id)
+		}
+	}
+}
+
+// onDefaultSnapshotUnavailable — консервативный исход при ошибке снимка
+// default-линий (ревью M3): смену default не обнаружить, поэтому прогон
+// идёт полным резолвом — как при подтверждённой смене, с пометкой всех
+// записей scan_runs.
+func (idx *Indexer) onDefaultSnapshotUnavailable(ctx context.Context, rootPath string) {
+	idx.errorLogger.Printf("Source discovery: default branch snapshot unavailable, forcing full references_code resolve")
+	idx.onDefaultBranchesChanged(ctx, rootPath, nil, nil)
+}
+
+// onDefaultBranchesChanged — реакция на смену default-ветки продукта:
+// все записи scan_runs помечаются незавершёнными (текущий прогон выполнит
+// полный резолв references_code), лог — в indexer_errors_*.log.
+func (idx *Indexer) onDefaultBranchesChanged(ctx context.Context, rootPath string, before, after map[int64]map[int64]bool) {
+	if idx.specMentions != nil {
+		idx.specMentions.DefaultBranchChanged = true
+	}
+	n, err := idx.db.MarkAllSpecMentionsPending(ctx)
+	if err != nil {
+		idx.logError(rootPath, "Source discovery: mark scan runs pending after default branch change: %v", err)
+		return
+	}
+	idx.errorLogger.Printf("Source discovery: default branch changed (before %v, after %v), marked %d scan runs pending full references_code resolve", before, after, n)
+}
+
+func int64SetKeys(set map[int64]struct{}) []int64 {
+	keys := make([]int64, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+// defaultBranchesChanged — сравнение снимков линий по множеству default-
+// линий каждого продукта, у которого до upsert'ов уже были строки; новый
+// продукт (строк раньше не было) сменой не считается.
+func defaultBranchesChanged(before, after map[int64]map[int64]bool) bool {
+	for productID, beforeBranches := range before {
+		if len(beforeBranches) == 0 {
+			continue
+		}
+		if !sameDefaultIDs(beforeBranches, after[productID]) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameDefaultIDs(a, b map[int64]bool) bool {
+	defaults := func(m map[int64]bool) []int64 {
+		var out []int64
+		for id, isDefault := range m {
+			if isDefault {
+				out = append(out, id)
+			}
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+		return out
+	}
+	aIDs, bIDs := defaults(a), defaults(b)
+	if len(aIDs) != len(bIDs) {
+		return false
+	}
+	for i := range aIDs {
+		if aIDs[i] != bIDs[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // cleanupStaleBranches удаляет строки линий без файлов, существовавшие до

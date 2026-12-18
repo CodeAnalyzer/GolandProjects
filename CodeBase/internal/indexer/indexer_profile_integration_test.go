@@ -72,13 +72,16 @@ func TestProfile_InitRun(t *testing.T) {
 	}
 
 	// По всем записям: Σ ≤ parse, cpu ≥ 0, failed только у ошибок.
+	// Допуск 1 нс: части и итог конвертируются в мс раздельно (nsToMs), сумма
+	// четырёх float64 может превысить float64 итога на ulp при cpu = 0
+	// (быстрые файлы) — это ошибка округления, а не профиля.
 	dump := readProfileDump(t, dumpPath)
 	if len(dump) != s.Count {
 		t.Fatalf("dump lines = %d, want %d", len(dump), s.Count)
 	}
 	sawPlainXML, sawSQLWithEntities := false, false
 	for _, rec := range dump {
-		if got := rec.CopyMs + rec.QueryMs + rec.ExecMs + rec.CommitMs; got > rec.ParseMs {
+		if got := rec.CopyMs + rec.QueryMs + rec.ExecMs + rec.CommitMs; got > rec.ParseMs+1e-6 {
 			t.Errorf("%s: Σ buckets = %f > parse = %f", rec.Path, got, rec.ParseMs)
 		}
 		if rec.CPUMs < 0 {

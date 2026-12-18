@@ -185,7 +185,7 @@ func (db *DB) FindDuplicateFileGenerations(ctx context.Context, rootPath string)
 // старым поколениям файлов (их рёбра пересоздаются из нового содержимого при
 // парсинге). Возвращает счётчики удалённых рёбер по source_type.
 func (db *DB) PurgeRelationSourcesByFileIDs(ctx context.Context, fileIDs []int64) (map[string]int64, error) {
-	return db.deleteRelationsByEntityFileIDs(ctx, fileIDs, "source")
+	return db.deleteRelationsByEntityFileIDs(ctx, fileIDs, "source", nil)
 }
 
 // DeleteUnresolvedRelationTargets удаляет рёбра, чьи target-сущности
@@ -194,12 +194,32 @@ func (db *DB) PurgeRelationSourcesByFileIDs(ctx context.Context, fileIDs []int64
 // на NOT EXISTS по живой БД: старые строки на этом шаге ещё живы (каскад
 // выполняется позже). Возвращает счётчики по target_type.
 func (db *DB) DeleteUnresolvedRelationTargets(ctx context.Context, fileIDs []int64) (map[string]int64, error) {
-	return db.deleteRelationsByEntityFileIDs(ctx, fileIDs, "target")
+	return db.deleteRelationsByEntityFileIDs(ctx, fileIDs, "target", nil)
+}
+
+// DeleteUnresolvedRelationTargetsReturning — вариант
+// DeleteUnresolvedRelationTargets, возвращающий помимо счётчиков источники
+// удалённых рёбер references_code (change spec-mentions-incremental-resolve,
+// правило 4 precise-слоя): цель ребра исчезла вместе со старым поколением —
+// источник обязан быть пересчитан пост-обработкой упоминаний независимо от
+// того, входит ли имя в затронутые новых поколений. Счётчики идентичны
+// DeleteUnresolvedRelationTargets (один DELETE ... RETURNING, число
+// возвращённых строк = числу удалённых).
+func (db *DB) DeleteUnresolvedRelationTargetsReturning(ctx context.Context, fileIDs []int64) (map[string]int64, []SpecSourceRef, error) {
+	var refs []SpecSourceRef
+	counts, err := db.deleteRelationsByEntityFileIDs(ctx, fileIDs, "target", func(sourceType string, sourceID int64, relationType string) {
+		if relationType == "references_code" {
+			refs = append(refs, SpecSourceRef{Type: sourceType, ID: sourceID})
+		}
+	})
+	return counts, refs, err
 }
 
 // deleteRelationsByEntityFileIDs — общая реализация purge источника и
 // удаления неустранимых целей: DELETE ... USING по каждой таблице сущностей.
-func (db *DB) deleteRelationsByEntityFileIDs(ctx context.Context, fileIDs []int64, side string) (map[string]int64, error) {
+// При collect != nil DELETE выполняется с RETURNING источника и типа связи
+// каждой удалённой строки (счётчики — по числу возвращённых строк).
+func (db *DB) deleteRelationsByEntityFileIDs(ctx context.Context, fileIDs []int64, side string, collect func(sourceType string, sourceID int64, relationType string)) (map[string]int64, error) {
 	counts := make(map[string]int64)
 	if len(fileIDs) == 0 {
 		return counts, nil
@@ -213,13 +233,23 @@ func (db *DB) deleteRelationsByEntityFileIDs(ctx context.Context, fileIDs []int6
 				end = len(fileIDs)
 			}
 			query := binding.buildRelationEntityDelete(side)
-			res, err := db.ExecContext(ctx, query, pq.Array(fileIDs[i:end]), binding.entityType)
-			if err != nil {
-				return nil, fmt.Errorf("failed to delete relations by %s %s: %w", side, binding.entityType, err)
-			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return nil, fmt.Errorf("failed to read deleted rows count (%s %s): %w", side, binding.entityType, err)
+			var n int64
+			if collect != nil {
+				deleted, err := db.execDeleteReturning(ctx, query, fileIDs[i:end], binding.entityType, collect)
+				if err != nil {
+					return nil, fmt.Errorf("failed to delete relations by %s %s: %w", side, binding.entityType, err)
+				}
+				n = deleted
+			} else {
+				res, err := db.ExecContext(ctx, query, pq.Array(fileIDs[i:end]), binding.entityType)
+				if err != nil {
+					return nil, fmt.Errorf("failed to delete relations by %s %s: %w", side, binding.entityType, err)
+				}
+				deleted, err := res.RowsAffected()
+				if err != nil {
+					return nil, fmt.Errorf("failed to read deleted rows count (%s %s): %w", side, binding.entityType, err)
+				}
+				n = deleted
 			}
 			total += n
 		}
@@ -228,6 +258,28 @@ func (db *DB) deleteRelationsByEntityFileIDs(ctx context.Context, fileIDs []int6
 		}
 	}
 	return counts, nil
+}
+
+// execDeleteReturning выполняет DELETE ... RETURNING source_type, source_id,
+// relation_type и передаёт каждую удалённую строку в collect; возвращает
+// число удалённых строк.
+func (db *DB) execDeleteReturning(ctx context.Context, query string, fileIDs []int64, entityType string, collect func(sourceType string, sourceID int64, relationType string)) (int64, error) {
+	rows, err := db.QueryContext(ctx, query+" RETURNING r.source_type, r.source_id, r.relation_type", pq.Array(fileIDs), entityType)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var n int64
+	for rows.Next() {
+		var sourceType, relationType string
+		var sourceID int64
+		if err := rows.Scan(&sourceType, &sourceID, &relationType); err != nil {
+			return 0, err
+		}
+		collect(sourceType, sourceID, relationType)
+		n++
+	}
+	return n, rows.Err()
 }
 
 func (b reconcileEntityBinding) buildRelationEntityDelete(side string) string {

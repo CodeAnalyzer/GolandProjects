@@ -54,6 +54,14 @@ type Indexer struct {
 	// spawnLSARetrain — точка подмены запуска отсоединённого процесса
 	// lsa-retrain в тестах; nil = реальный spawnLSARetrainProcess.
 	spawnLSARetrain func(model string, jobID int64) error
+	// specMentions — данные текущего прогона для инкрементальной пост-
+	// обработки spec_code_mentions (change spec-mentions-incremental-resolve);
+	// создаётся beginSpecMentionsRun в пайплайне, nil вне пайплайна = полный
+	// резолв (см. indexer_spec_mentions_run.go).
+	specMentions *specMentionsRunState
+	// specLookups — seam name-based lookup'ов стадии spec-mentions для тестов
+	// (заглушка с ошибкой → all-or-nothing); nil = idx.db (design D8).
+	specLookups specMentionNameResolver
 }
 
 // indexerSharedState — состояние, разделяемое между корневым Indexer и его

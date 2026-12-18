@@ -10,7 +10,7 @@ import (
 // КОНТРАКТ: любое изменение DDL-списка InitSchemaCtx (колонки, индексы,
 // ограничения, миграции) требует bump этой версии — иначе fast-path
 // пропустит проход и новое DDL молча не применится на существующих БД.
-const CurrentSchemaVersion = "codebase_schema_v13"
+const CurrentSchemaVersion = "codebase_schema_v14"
 
 const schemaInitLockKey = "codebase/schema-init"
 
@@ -52,6 +52,14 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 		`ALTER TABLE scan_runs ADD COLUMN IF NOT EXISTS files_added INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE scan_runs ADD COLUMN IF NOT EXISTS files_updated INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE scan_runs ADD COLUMN IF NOT EXISTS files_deleted INTEGER NOT NULL DEFAULT 0`,
+	// Признак незавершённого пересчёта references_code (v14, change
+	// spec-mentions-incremental-resolve): новая запись прогона создаётся с
+	// TRUE, снимается после успешной пост-обработки spec_code_mentions у всех
+	// записей; запись предыдущего прогона с TRUE заставляет следующий прогон
+	// выполнить полный резолв. DEFAULT TRUE относит к «незавершённым» и записи
+	// предыдущих прогонов — первый прогон после апгрейда полный (проверка
+	// эквивалентности нового пути).
+	`ALTER TABLE scan_runs ADD COLUMN IF NOT EXISTS spec_mentions_pending BOOLEAN NOT NULL DEFAULT TRUE`,
 		`CREATE TABLE IF NOT EXISTS stats_snapshot (
 			id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
 			payload JSONB NOT NULL,
@@ -1170,6 +1178,10 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_api_contracts_business_object ON api_contracts(business_object)`,
 		`CREATE INDEX IF NOT EXISTS idx_api_contract_params_contract_id ON api_contract_params(contract_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_api_contract_tables_contract_id ON api_contract_tables(contract_id)`,
+	// LOWER(table_name): lookup владельцев контрактных таблиц по списку имён
+	// (FindAPIContractIDsByTableNames) — индексный доступ вместо двух
+	// seq-scan за вызов (change spec-mentions-incremental-resolve).
+	`CREATE INDEX IF NOT EXISTS idx_api_contract_tables_lower_table_name ON api_contract_tables(LOWER(table_name))`,
 		`CREATE INDEX IF NOT EXISTS idx_api_contract_table_fields_table_id ON api_contract_table_fields(contract_table_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_api_business_object_params_file_id ON api_business_object_params(file_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_api_business_object_tables_file_id ON api_business_object_tables(file_id)`,
@@ -1225,6 +1237,12 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_spec_requirements_cap ON spec_requirements(capability_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_spec_requirements_file_id ON spec_requirements(file_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_spec_scenarios_req ON spec_scenarios(requirement_id)`,
+	// file_id сущностей спек (change spec-mentions-incremental-resolve):
+	// выборка источников инкрементальной пост-обработки упоминаний по файлам
+	// прогона, разбор spec-файла (FindSpecScenarioIDsByFile) и каскадные
+	// удаления при удалении строк files — до индексов seq scan.
+	`CREATE INDEX IF NOT EXISTS idx_spec_scenarios_file_id ON spec_scenarios(file_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_spec_usecases_file_id ON spec_usecases(file_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_spec_usecases_config ON spec_usecases(spec_config_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_spec_usecase_steps_file_id ON spec_usecase_steps(file_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_spec_usecase_steps_uc ON spec_usecase_steps(usecase_id, flow_kind, step_order)`,
@@ -1233,6 +1251,11 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_spec_change_delta_change ON spec_change_delta(change_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_spec_code_mentions_name_lower ON spec_code_mentions(LOWER(mention_name))`,
 		`CREATE INDEX IF NOT EXISTS idx_spec_code_mentions_source ON spec_code_mentions(source_type, source_id)`,
+	// file_id упоминаний: scoped load инкрементальной пост-обработки и
+	// каскадное удаление упоминаний при удалении строк files (FK CASCADE) —
+	// до индекса обе операции были seq scan по 630K строк (change
+	// spec-mentions-incremental-resolve).
+	`CREATE INDEX IF NOT EXISTS idx_spec_code_mentions_file_id ON spec_code_mentions(file_id)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_spec_vocab_term ON spec_vocab(generation, term)`,
 		`DROP INDEX IF EXISTS idx_spec_embeddings_spec`,
 		`CREATE INDEX IF NOT EXISTS idx_spec_embeddings_spec ON spec_embeddings(generation, spec_id, embed_level)`,

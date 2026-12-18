@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 func normalizeDSProductName(productName string) string {
@@ -99,6 +101,42 @@ func (db *DB) SetDefaultBranch(ctx context.Context, productID int64, branchName 
 	return nil
 }
 
+// DSProductBranchDefaults возвращает снимок линий продуктов: продукт →
+// (id строки линии → is_default) — для обнаружения смены default-ветки
+// discovery (change spec-mentions-incremental-resolve, задача 2.6): снимок
+// до upsert'ов линий сравнивается со снимком после SetDefaultBranch по
+// множеству default-линий каждого продукта, у которого до upsert'ов уже были
+// строки; сброс is_default при path-конфликте с восстановлением тем же
+// default снимки не меняет, новый продукт (строк раньше не было) сменой не
+// считается — его файлы новы и покрыты S₁/N.
+func (db *DB) DSProductBranchDefaults(ctx context.Context, productIDs []int64) (map[int64]map[int64]bool, error) {
+	result := make(map[int64]map[int64]bool, len(productIDs))
+	if len(productIDs) == 0 {
+		return result, nil
+	}
+	rows, err := db.QueryContext(ctx, `
+		SELECT ds_product_id, id, COALESCE(is_default, FALSE) FROM ds_products_branch
+		WHERE ds_product_id = ANY($1)
+		ORDER BY ds_product_id, id
+	`, pq.Array(productIDs))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read ds product branch defaults: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var productID, branchID int64
+		var isDefault bool
+		if err := rows.Scan(&productID, &branchID, &isDefault); err != nil {
+			return nil, fmt.Errorf("failed to read ds product branch default: %w", err)
+		}
+		if result[productID] == nil {
+			result[productID] = make(map[int64]bool)
+		}
+		result[productID][branchID] = isDefault
+	}
+	return result, rows.Err()
+}
+
 // DeleteStaleDSProductBranches удаляет строки линий без файлов, существовавшие
 // до cutoff: каталог источника исчез (файлы удалены сканом) или переключен на
 // другую линию. Свежие строки текущего скана (indexed_at >= cutoff) не
@@ -148,7 +186,8 @@ func BackfillFilesFromSourcesSQL(sourceCount int) string {
 		FROM src s
 		WHERE (f.path LIKE s.prefix || '/%' OR f.path LIKE s.prefix || '\\%')
 		  AND (f.ds_product_id IS DISTINCT FROM s.product_id
-		       OR f.ds_product_branch_id IS DISTINCT FROM s.branch_id)`)
+		       OR f.ds_product_branch_id IS DISTINCT FROM s.branch_id)
+	RETURNING f.id`)
 	return sb.String()
 }
 
@@ -157,13 +196,16 @@ func BackfillFilesFromSourcesSQL(sourceCount int) string {
 // '\'): чинит строки, пропущенные pre-filter'ом по mtime+size, и старые
 // псевдопродукты эвристики по имени каталога — без переиндексации
 // содержимого. Источники — непосредственные дети root_path, префиксы не
-// пересекаются. Возвращает число изменённых строк. План — Seq Scan по files
-// (bulk-форма: паттерн LIKE вычисляется из колонки VALUES-джойна, индексного
-// диапазона нет; префиксы покрывают всё дерево — см. design D3 change
-// update-startup-visibility).
-func (db *DB) BackfillFilesFromSources(ctx context.Context, sources []FileSourceBinding) (int64, error) {
+// пересекаются. Возвращает id изменённых строк (RETURNING): discovery
+// передаёт их пост-обработке spec_code_mentions (change
+// spec-mentions-incremental-resolve, задача 2.5) — spec-файлы как
+// сменившие scope источников, кода-файлы как кандидаты precise-слоя. План —
+// Seq Scan по files (bulk-форма: паттерн LIKE вычисляется из колонки
+// VALUES-джойна, индексного диапазона нет; префиксы покрывают всё дерево —
+// см. design D3 change update-startup-visibility).
+func (db *DB) BackfillFilesFromSources(ctx context.Context, sources []FileSourceBinding) ([]int64, error) {
 	if len(sources) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 
 	args := make([]interface{}, 0, len(sources)*3)
@@ -175,13 +217,21 @@ func (db *DB) BackfillFilesFromSources(ctx context.Context, sources []FileSource
 		args = append(args, escapeLikeAll(s.Path), s.ProductID, s.BranchID)
 	}
 
-	tag, err := db.ExecContext(ctx, BackfillFilesFromSourcesSQL(len(sources)), args...)
+	rows, err := db.QueryContext(ctx, BackfillFilesFromSourcesSQL(len(sources)), args...)
 	if err != nil {
-		return 0, fmt.Errorf("failed to backfill files from sources: %w", err)
+		return nil, fmt.Errorf("failed to backfill files from sources: %w", err)
 	}
-	rows, err := tag.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("failed to count backfilled files: %w", err)
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("failed to read backfilled file id: %w", err)
+		}
+		ids = append(ids, id)
 	}
-	return rows, nil
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read backfilled file ids: %w", err)
+	}
+	return ids, nil
 }

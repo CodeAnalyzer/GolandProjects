@@ -8,7 +8,9 @@
 
 ### Requirement: Инвариант целостности графа после прогона
 
-После успешного завершения `Init` или `Update` система SHALL не оставлять в `relations` ни одного ребра, у которого `source_type`/`source_id` или `target_type`/`target_id` не соответствует существующей сущности. Инвариант применяется ко всем семействам рёбер, создаваемым по файлам: `calls_procedure`, `dispatches_to`, `dispatches_to_subscriber`, `references_table`, `selects_from`, `inserts_into`, `updates`, `deletes_from`, `builds_query`, `executes_query`, `has_field`, `has_param`, `uses_param`, `implements_contract`, `executes_contract`, `publishes_event`. Семейства, пересобираемые глобально каждый прогон (`subscribes_to_event`, `references_code`, `depends_on_capability`, `usecase_involves`, `change_modifies`), сохраняют текущее поведение и в per-file инвариант не входят.
+После успешного завершения `Init` или `Update` система SHALL не оставлять в `relations` ни одного ребра, у которого `source_type`/`source_id` или `target_type`/`target_id` не соответствует существующей сущности. Инвариант применяется ко всем семействам рёбер, создаваемым по файлам: `calls_procedure`, `dispatches_to`, `dispatches_to_subscriber`, `references_table`, `selects_from`, `inserts_into`, `updates`, `deletes_from`, `builds_query`, `executes_query`, `has_field`, `has_param`, `uses_param`, `implements_contract`, `executes_contract`, `publishes_event`, `references_code`. Семейства, пересобираемые глобально каждый прогон (`subscribes_to_event`, `depends_on_capability`, `usecase_involves`, `change_modifies`), сохраняют текущее поведение и в per-file инвариант не входят.
+
+Для `references_code` инвариант SHALL обеспечиваться совместно этапом согласования графа и инкрементальной пост-обработкой упоминаний: этап согласования удаляет рёбра исчезнувших источников и неустранимых целей и переносит цели на новое поколение того же файла, пост-обработка пересчитывает затронутые источники (см. `indexing/openspec-parsing`). Ребро `references_code` после прогона либо отсутствует (упоминание осталось пробелом покрытия), либо указывает на существующую сущность.
 
 #### Scenario: Инкрементальный прогон после изменения файлов
 
@@ -34,6 +36,20 @@
 - **WHEN** `Update` завершается
 - **THEN** рёбра предыдущего поколения этого файла не остаются в `relations`
 - **AND** в графе нет рёбер, ссылающихся на отсутствующие сущности
+
+#### Scenario: Изменение файла цели references_code
+
+- **GIVEN** ребро `references_code` от требования спеки указывает на отчётную форму; файл формы переиндексирован
+- **WHEN** прогон завершён
+- **THEN** в `relations` нет ребра `references_code`, указывающего на сущность старого поколения формы
+- **AND** ребро либо пересоздано на сущность нового поколения, либо отсутствует (упоминание осталось пробелом покрытия)
+
+#### Scenario: Удаление spec-файла
+
+- **GIVEN** ребро `references_code` от capability удалённого с диска `spec.md`
+- **WHEN** выполняется `update` и прогон завершён
+- **THEN** ребро удалено этапом согласования графа
+- **AND** пост-обработка упоминаний не выполняет глобальной зачистки семейства
 
 ### Requirement: Согласование рёбер переиндексированных и удалённых файлов
 
