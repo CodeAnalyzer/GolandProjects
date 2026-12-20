@@ -122,7 +122,8 @@ func serializeSequential(events []TRCEvent, columnsJSONs [][]byte, paramsJSONs [
 }
 
 // sanitizeParams возвращает копию params с очищенными от нулевых байтов (0x00)
-// строковыми значениями. PostgreSQL jsonb не принимает \u0000 в строках.
+// строковыми значениями. PostgreSQL не принимает \u0000 в текстовых значениях
+// (в том числе внутри JSON-текста trc_events.params).
 func sanitizeParams(params []TRCParam) []TRCParam {
 	hasNull := false
 	for _, p := range params {

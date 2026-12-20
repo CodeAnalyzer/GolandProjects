@@ -4,9 +4,11 @@ package trcsvc
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 
+	"github.com/codebase/internal/store"
 	"github.com/codebase/internal/store/testutil"
 	"github.com/codebase/internal/trc"
 )
@@ -178,6 +180,43 @@ func TestExecuteParse_InterruptedSessionNotReused(t *testing.T) {
 	}
 	if orphanHashed != 1 || newHashed != 1 {
 		t.Fatalf("orphanHashed=%d newHashed=%d, want 1/1", orphanHashed, newHashed)
+	}
+}
+
+// TestExecuteParse_AnalyzeFailureKeepsReuse_TRC — задача 2.1 change
+// speedup-session-load: ошибка шага ANALYZE после загрузки не превращает
+// полную сессию в «обрывок» — хеш проставляется, повторный parse
+// переиспользует сессию (use_count = 2), а не создаёт дубль.
+func TestExecuteParse_AnalyzeFailureKeepsReuse_TRC(t *testing.T) {
+	db := testutil.Open(t)
+	ctx := context.Background()
+	p := trcTestPath(t)
+
+	restore := trc.AnalyzeEventsTableForTest(func(context.Context, *store.DB) error {
+		return errors.New("forced analyze failure")
+	})
+	defer restore()
+
+	r1, err := ExecuteParse(ctx, db, p, ParseOptions{})
+	if err != nil {
+		t.Fatalf("ExecuteParse with failing ANALYZE step: %v", err)
+	}
+	if r1.SessionID == 0 || r1.UseCount != 1 {
+		t.Fatalf("first parse: SessionID=%d UseCount=%d, want >0/1", r1.SessionID, r1.UseCount)
+	}
+	r2, err := ExecuteParse(ctx, db, p, ParseOptions{})
+	if err != nil {
+		t.Fatalf("second ExecuteParse: %v", err)
+	}
+	if r2.SessionID != r1.SessionID {
+		t.Fatalf("сессия не переиспользована после ошибки ANALYZE: %d vs %d (создан дубль)", r2.SessionID, r1.SessionID)
+	}
+	if r2.UseCount != 2 {
+		t.Fatalf("UseCount после повторного parse = %d, want 2", r2.UseCount)
+	}
+	var sessions int
+	if err := db.QueryRow(`SELECT count(*) FROM trc_sessions WHERE file_path = $1 AND file_hash IS NOT NULL`, p).Scan(&sessions); err != nil || sessions != 1 {
+		t.Fatalf("сессий с хешем для файла: %d (want 1), err=%v", sessions, err)
 	}
 }
 

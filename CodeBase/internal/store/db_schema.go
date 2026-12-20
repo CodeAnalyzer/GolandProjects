@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 )
 
@@ -10,9 +11,31 @@ import (
 // КОНТРАКТ: любое изменение DDL-списка InitSchemaCtx (колонки, индексы,
 // ограничения, миграции) требует bump этой версии — иначе fast-path
 // пропустит проход и новое DDL молча не применится на существующих БД.
-const CurrentSchemaVersion = "codebase_schema_v14"
+const CurrentSchemaVersion = "codebase_schema_v15"
 
 const schemaInitLockKey = "codebase/schema-init"
+
+// schemaMigrationsDDL — учётная таблица маркеров миграций. Используется и в
+// основном DDL-списке, и в поблочной миграции таблиц сессий (та пишет маркеры
+// до основного списка и при необходимости создаёт таблицу сама).
+const schemaMigrationsDDL = "CREATE TABLE IF NOT EXISTS schema_migrations (\n\t\t\tversion TEXT PRIMARY KEY,\n\t\t\tapplied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n\t\t)"
+
+// SchemaMigrationsDDL — DDL учётной таблицы миграций; нужен тестам, которые
+// готовят БД предыдущей версии схемы вручную. Только для чтения в тестах.
+func SchemaMigrationsDDL() string { return schemaMigrationsDDL }
+
+// sessionLoadReloptions — пороги хранения таблиц-приёмников сессий RTI/TRC
+// (change speedup-session-load, схема v15). Insert-triggered VACUUM и
+// авто-ANALYZE не срабатывают при загрузке до 10 млн строк: формула PG —
+// threshold + scale_factor × reltuples, поэтому «отключения» отдельным
+// ключом нет, порог лишь вынесен за рабочие размеры (на больших таблицах —
+// не чаще одного раза на удвоение числа строк). Вакуум мёртвых строк
+// (после delete/prune) остаётся серверским. Статистику после загрузки
+// обновляет явный ANALYZE в ParseFileToDB/rti.SaveSession.
+const sessionLoadReloptions = "autovacuum_vacuum_insert_threshold = 10000000, " +
+	"autovacuum_vacuum_insert_scale_factor = 1.0, " +
+	"autovacuum_analyze_threshold = 10000000, " +
+	"autovacuum_analyze_scale_factor = 1.0"
 
 // InitSchema создаёт схему БД если она не существует
 func (db *DB) InitSchemaCtx(ctx context.Context) error {
@@ -66,10 +89,7 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 			lsa_generation TEXT NOT NULL DEFAULT '',
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
-		`CREATE TABLE IF NOT EXISTS schema_migrations (
-			version TEXT PRIMARY KEY,
-			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-		)`,
+		schemaMigrationsDDL,
 		`CREATE TABLE IF NOT EXISTS ds_products (
 			id BIGSERIAL PRIMARY KEY,
 			product_name TEXT NOT NULL,
@@ -613,7 +633,15 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 		table_name TEXT NOT NULL,
 		line_number INTEGER NOT NULL DEFAULT 0
 	)`,
-		`CREATE TABLE IF NOT EXISTS rti_sessions (
+		// Таблицы сессий RTI/TRC — UNLOGGED (схема v15, change speedup-session-load):
+		// сессии — производные данные (перепарсинг стоит минут), WAL на 2.7 ГБ
+		// за загрузку 1.4 ГБ трейса и ожидания его сброса — чистая потеря на
+		// слабом диске. Цена: после аварийного останова сервера сохранённые
+		// сессии отсутствуют (таблицы опустошаются при восстановлении), файлы
+		// перепарсиваются. Все FK между таблицами одной сессии остаются внутри
+		// кластера UNLOGGED; FK trc_events → trc_sessions снят (построчная
+		// SPI-проверка, CASCADE приложением не использовался).
+		`CREATE UNLOGGED TABLE IF NOT EXISTS rti_sessions (
 			id BIGSERIAL PRIMARY KEY,
 			file_path TEXT NOT NULL,
 			session_name TEXT NOT NULL DEFAULT '',
@@ -625,7 +653,7 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 			unparsed_lines INTEGER NOT NULL DEFAULT 0,
 			client_events_count INTEGER NOT NULL DEFAULT 0
 		)`,
-		`CREATE TABLE IF NOT EXISTS rti_calls (
+		`CREATE UNLOGGED TABLE IF NOT EXISTS rti_calls (
 			id BIGSERIAL PRIMARY KEY,
 			session_id BIGINT NOT NULL REFERENCES rti_sessions(id) ON DELETE CASCADE,
 			procedure TEXT NOT NULL,
@@ -643,23 +671,23 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 			ret_val_context TEXT,
 			parent_id BIGINT,
 			spid INTEGER NOT NULL DEFAULT 0
-		)`,
-		`CREATE TABLE IF NOT EXISTS rti_params (
+		) WITH (` + sessionLoadReloptions + `)`,
+		`CREATE UNLOGGED TABLE IF NOT EXISTS rti_params (
 			id BIGSERIAL PRIMARY KEY,
 			call_id BIGINT NOT NULL REFERENCES rti_calls(id) ON DELETE CASCADE,
 			name TEXT NOT NULL,
 			type TEXT NOT NULL,
 			value TEXT
-		)`,
-		`CREATE TABLE IF NOT EXISTS rti_checkpoints (
+		) WITH (` + sessionLoadReloptions + `)`,
+		`CREATE UNLOGGED TABLE IF NOT EXISTS rti_checkpoints (
 			id BIGSERIAL PRIMARY KEY,
 			call_id BIGINT NOT NULL REFERENCES rti_calls(id) ON DELETE CASCADE,
 			label TEXT NOT NULL,
 			timestamp TIMESTAMPTZ,
 			elapsed_ms INTEGER NOT NULL DEFAULT 0,
 			line_no INTEGER NOT NULL DEFAULT 0
-		)`,
-		`CREATE TABLE IF NOT EXISTS rti_blog_blocks (
+		) WITH (` + sessionLoadReloptions + `)`,
+		`CREATE UNLOGGED TABLE IF NOT EXISTS rti_blog_blocks (
 			id         BIGSERIAL PRIMARY KEY,
 			session_id BIGINT NOT NULL REFERENCES rti_sessions(id) ON DELETE CASCADE,
 			call_id    BIGINT REFERENCES rti_calls(id) ON DELETE CASCADE,
@@ -669,8 +697,8 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 			elapsed_ms INTEGER NOT NULL DEFAULT 0,
 			enter_line INTEGER NOT NULL DEFAULT 0,
 			exit_line  INTEGER NOT NULL DEFAULT 0
-		)`,
-		`CREATE TABLE IF NOT EXISTS rti_blog_tables (
+		) WITH (` + sessionLoadReloptions + `)`,
+		`CREATE UNLOGGED TABLE IF NOT EXISTS rti_blog_tables (
 			id             BIGSERIAL PRIMARY KEY,
 			session_id     BIGINT NOT NULL REFERENCES rti_sessions(id) ON DELETE CASCADE,
 			call_id        BIGINT REFERENCES rti_calls(id) ON DELETE CASCADE,
@@ -679,11 +707,11 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 			row_count      INTEGER NOT NULL DEFAULT 0,
 			rows_data      TEXT,
 			enter_line     INTEGER NOT NULL DEFAULT 0
-		)`,
+		) WITH (` + sessionLoadReloptions + `)`,
 		// ALTER для существующих БД, созданных до появления client_events_count
 		// (CREATE TABLE IF NOT EXISTS не добавляет колонки в уже существующую таблицу).
 		`ALTER TABLE rti_sessions ADD COLUMN IF NOT EXISTS client_events_count INTEGER NOT NULL DEFAULT 0`,
-		`CREATE TABLE IF NOT EXISTS trc_sessions (
+		`CREATE UNLOGGED TABLE IF NOT EXISTS trc_sessions (
 			id BIGSERIAL PRIMARY KEY,
 			file_path TEXT NOT NULL,
 			session_name TEXT NOT NULL DEFAULT '',
@@ -721,9 +749,12 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 		`ALTER TABLE trc_sessions ADD COLUMN IF NOT EXISTS session_name TEXT NOT NULL DEFAULT ''`,
 		`UPDATE rti_sessions SET session_name = substring(file_path from '[^/\\]+$') WHERE session_name = ''`,
 		`UPDATE trc_sessions SET session_name = substring(file_path from '[^/\\]+$') WHERE session_name = ''`,
-		`CREATE TABLE IF NOT EXISTS trc_events (
+		// Снимки декодированных колонок — TEXT с JSON-текстом (v15): их читает
+		// только Go (unmarshalColumns), серверная jsonb-конвертация при вставке
+		// (24–31 мкс/строку) — чистая потеря. FK на trc_sessions снят.
+		`CREATE UNLOGGED TABLE IF NOT EXISTS trc_events (
 			id             BIGSERIAL PRIMARY KEY,
-			session_id     BIGINT NOT NULL REFERENCES trc_sessions(id) ON DELETE CASCADE,
+			session_id     BIGINT NOT NULL,
 			event_class    INTEGER NOT NULL DEFAULT 0,
 			event_name     TEXT,
 			text_data      TEXT,
@@ -749,15 +780,20 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 			error          INTEGER,
 			severity       INTEGER,
 			success        INTEGER,
-			params         JSONB,
-			columns        JSONB,
+			params         TEXT,
+			columns        TEXT,
 			parent_id      BIGINT,
 			depth          INTEGER NOT NULL DEFAULT 0
-		)`,
-		// ALTER для существующих БД, созданных до добавления parent_id/depth
+		) WITH (` + sessionLoadReloptions + `)`,
+		// ALTER для существующих БД, созданных до добавления parent_id/depth,
+		// и заготовок без колонок снимков (ADD COLUMN IF NOT EXISTS добавляет
+		// их с типом TEXT); jsonb существующих таблиц меняет поблочная
+		// миграция migrateSessionTables.
 		`ALTER TABLE trc_events ADD COLUMN IF NOT EXISTS parent_id BIGINT`,
 		`ALTER TABLE trc_events ADD COLUMN IF NOT EXISTS depth INTEGER NOT NULL DEFAULT 0`,
-		`CREATE TABLE IF NOT EXISTS rti_client_events (
+		`ALTER TABLE trc_events ADD COLUMN IF NOT EXISTS params TEXT`,
+		`ALTER TABLE trc_events ADD COLUMN IF NOT EXISTS columns TEXT`,
+		`CREATE UNLOGGED TABLE IF NOT EXISTS rti_client_events (
 			id             BIGSERIAL PRIMARY KEY,
 			session_id     BIGINT NOT NULL REFERENCES rti_sessions(id) ON DELETE CASCADE,
 			parent_id      BIGINT,
@@ -773,7 +809,7 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 			elapsed_ms     INTEGER NOT NULL DEFAULT 0,
 			payload        JSONB,
 			server_call_id BIGINT REFERENCES rti_calls(id) ON DELETE SET NULL
-		)`,
+		) WITH (` + sessionLoadReloptions + `)`,
 		// Миграция legacy-FK rti_client_events.server_call_id: в старых БД
 		// ограничение создано без правила удаления (NO ACTION), что ломает
 		// batch-удаление rti_calls (rti delete/prune падают на FK). Guard по
@@ -1303,34 +1339,58 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 	}
 	defer conn.Close()
 
-	tx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin schema initialization transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, schemaInitLockKey); err != nil {
+	// Session-level advisory lock на выделенном соединении — до завершения
+	// всего прохода (явный unlock в defer), а не xact-lock внутри
+	// транзакции: поблочная миграция таблиц сессий и DDL-транзакция
+	// выполняются на этом же соединении и не требуют второго соединения из
+	// пула — иначе max_open_conns = 1 приводил к зависанию (code-review
+	// speedup-session-load S2). Отмена ctx во время ожидания локов
+	// возвращает ошибку; если лок всё же успел взяться, defer его снимет.
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, schemaInitLockKey); err != nil {
 		return fmt.Errorf("acquire schema init lock: %w", err)
 	}
+	defer func() {
+		// context.Background: unlock обязан выполниться и при отменённом ctx.
+		if _, err := conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, schemaInitLockKey); err != nil {
+			// Соединение с возможно удерживаемым локом нельзя возвращать в пул:
+			// помечаем его негодным — database/sql закроет физическое соединение.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
 	// Double-check: пока ожидали блокировку, другой процесс мог выполнить
-	// полный проход — тогда завершаемся без повторного DDL (откат транзакции
-	// освобождает advisory-lock). Существование schema_migrations проверяется
-	// через to_regclass: прямое SELECT по отсутствующей таблице прервало бы
-	// транзакцию (42P01), и весь последующий DDL игнорировался бы.
+	// полный проход — тогда завершаемся без повторного DDL. Существование
+	// schema_migrations проверяется через to_regclass: прямой SELECT по
+	// отсутствующей таблице прервал бы соединение (42P01), и весь
+	// последующий DDL игнорировался бы. Две инструкции без транзакции: гонку
+	// исключает удерживаемый advisory lock.
 	var migTable *string
-	if scanErr := tx.QueryRowContext(ctx, `SELECT to_regclass('schema_migrations')::text`).Scan(&migTable); scanErr != nil {
-		// Отмена контекста или сбой соединения — наружу, а не продолжение к DDL.
+	if scanErr := conn.QueryRowContext(ctx, `SELECT to_regclass('schema_migrations')::text`).Scan(&migTable); scanErr != nil {
 		return fmt.Errorf("schema version double-check: %w", scanErr)
 	}
 	if migTable != nil {
 		var schemaCurrent bool
-		if checkErr := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1)`, CurrentSchemaVersion).Scan(&schemaCurrent); checkErr != nil {
+		if checkErr := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1)`, CurrentSchemaVersion).Scan(&schemaCurrent); checkErr != nil {
 			return fmt.Errorf("schema version double-check: %w", checkErr)
 		}
 		if schemaCurrent {
 			return nil
 		}
 	}
+	// Поблочная миграция таблиц сессий (v15, change speedup-session-load):
+	// отдельными транзакциями на том же выделенном соединении — под уже
+	// взятым advisory-lock (параллельные инициализации ждут его), но до
+	// записи общего маркера версии: отмена на границе таблиц сохраняет
+	// переведённые таблицы с их маркерами, повторный запуск продолжает с
+	// первой непереведённой, crash между таблицами не даёт ложного fast-path.
+	if err := migrateSessionTables(ctx, conn); err != nil {
+		return fmt.Errorf("failed to migrate session tables: %w", err)
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin schema initialization transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 	for _, stmt := range statements {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("failed to initialize schema: %w", err)

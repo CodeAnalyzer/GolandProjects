@@ -25,8 +25,8 @@ import (
 
 var (
 	appName        = "CodeBase"
-	version        = "0.9.6"
-	buildNumber    = "1778"
+	version        = "0.9.7"
+	buildNumber    = "1884"
 	copyright      = "Copyright (c) 2026"
 	cfgFile        string
 	commandLogger  *log.Logger
@@ -147,9 +147,24 @@ func initCommandLogger(startedAt time.Time) {
 	}
 	commandLogFile = file
 	commandLogger = log.New(file, "", 0)
+	// Информационная диагностика инструментов (фазы загрузки TRC, поблочная
+	// миграция схемы, best-effort ANALYZE) — только в журнал команды, не на
+	// консоль: детальные строки ломали бы строку прогресса `preparing | …`.
+	// Стандартный log не трогаем: им пользуются indexer/systemsvc для редких
+	// ошибок, которые должны оставаться в stderr (code-review B2).
+	util.Diag.SetOutput(file)
+	commandDiagWired = true
 }
 
+// commandDiagWired — util.Diag перенаправлен в журнал команды
+// (восстанавливается в closeCommandLogger).
+var commandDiagWired bool
+
 func closeCommandLogger() {
+	if commandDiagWired {
+		util.Diag.SetOutput(os.Stderr)
+		commandDiagWired = false
+	}
 	if commandLogFile != nil {
 		_ = commandLogFile.Close()
 		commandLogFile = nil

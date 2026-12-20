@@ -72,13 +72,13 @@
 
 ### Requirement: Извлечение процедур и параметров из TextData
 
-Система SHALL извлекать имя процедуры и параметры из TextData событий (regex-эвристика для exec-statements) для агрегации и анализа.
+Система SHALL извлекать имя процедуры и параметры из TextData событий (regex-эвристика для exec-statements) для агрегации и анализа. Извлечённые параметры SHALL сохраняться в `trc_events.params` как JSON-текст (тип TEXT).
 
 #### Scenario: Извлечение процедуры из RPC:Completed
 
 - **GIVEN** .trc файл с событием RPC:Completed, где TextData содержит `exec MyProc @Param1 = 1, @Param2 = 'test'`
 - **WHEN** выполняется парсинг
-- **THEN** procedure извлечена как `MyProc`, params сохранены как JSONB
+- **THEN** procedure извлечена как `MyProc`, params сохранены как JSON-текст (TEXT)
 
 ### Requirement: Enrichment из индекса
 
@@ -106,7 +106,7 @@
 
 ### Requirement: Параллельный enrichment для больших трейсов
 
-Система SHALL поддерживать параллельный enrichment для больших трейсов с настраиваемым количеством workers через `trc.max_enrich_workers` и `trc.min_procs_for_parallel_enrich`. Параллельная обработка событий и JSON-сериализация выполняются в `enrich_parallel.go`, включая санитайзинг `\0x00` байт (недопустимых в PostgreSQL `jsonb`) перед записью.
+Система SHALL поддерживать параллельный enrichment для больших трейсов с настраиваемым количеством workers через `trc.max_enrich_workers` и `trc.min_procs_for_parallel_enrich`. Параллельная обработка событий и JSON-сериализация выполняются в `enrich_parallel.go`, включая санитайзинг `\0x00` байт (недопустимых в текстовых значениях PostgreSQL) перед записью. Сериализованные снимки колонок и параметров записываются в `trc_events.columns` и `trc_events.params` как JSON-текст (тип TEXT): серверная jsonb-конвертация при загрузке не выполняется, содержимое остаётся валидным JSON.
 
 #### Scenario: Параллельный enrichment
 
@@ -117,12 +117,21 @@
 #### Scenario: Санитайзинг \0x00 для jsonb
 
 - **GIVEN** событие с TextData, содержащим `\0x00` байт (артефакт кодировки)
-- **WHEN** выполняется JSON-сериализация параметров перед записью в `trc_events.params` (JSONB)
-- **THEN** `\0x00` байты удалены/заменены, JSON валиден для PostgreSQL `jsonb`
+- **WHEN** выполняется JSON-сериализация параметров перед записью в `trc_events.params` (TEXT с JSON-содержимым; JSON валиден и для `jsonb`)
+- **THEN** `\0x00` байты удалены/заменены, JSON валиден и восстанавливается при чтении
+
+#### Scenario: Снимок без серверной конвертации
+
+- **GIVEN** .trc файл с 1 000 000 событий
+- **WHEN** выполняется загрузка сессии
+- **THEN** `trc_events.columns` и `trc_events.params` содержат JSON-текст байт-в-байт с тем, что сериализовано в Go
+- **AND** сервер не выполняет jsonb-разбор значений этих колонок при вставке
 
 ### Requirement: Streaming-парсинг с callback и ParseFileToDB
 
 Система SHALL предоставлять streaming-режим парсинга через `parseEventsStreamingCB` (`parser.go:190-265`) с callback-ом на каждое событие, без накопления всех событий в памяти. На основе streaming-парсинга построен `ParseFileToDB` (`parse_to_db.go`) — связка «парсинг + сразу запись в БД», используемая `trcsvc.ExecuteParse` при доступной БД (без промежуточного накопления `parseResult.Events`).
+
+Запись батча в БД и разбор/сериализация следующего батча SHALL перекрываться во времени: пока выполняется запись батча N, декодирование и подготовка батча N+1 идут параллельно, так что общее время загрузки определяется большей из двух составляющих, а не их суммой. Команда parse SHALL сообщать разбивку времени по фазам загрузки (чтение заголовка, декодирование, сериализация, запись в БД) в логе команды, чтобы узкое место клиентской части было наблюдаемо без внешних приборов.
 
 #### Scenario: Streaming-парсинг большого .trc
 
@@ -136,6 +145,18 @@
 - **WHEN** `trcsvc.ExecuteParse` вызывает `trc.ParseFileToDB(ctx, filePath, db)`
 - **THEN** события парсятся streaming-режиме и записываются в `trc_events` по мере парсинга
 - **AND** возвращается `session_id` и `totalEvents` без удержания всех событий в памяти
+
+#### Scenario: Разбор и запись перекрываются
+
+- **GIVEN** .trc файл, разбор которого занимает Tdecode, а запись батчей в БД — Tcopy
+- **WHEN** выполняется `trc parse`
+- **THEN** время загрузки не превышает max(Tdecode, Tcopy) плюс overhead первого и последнего батча
+
+#### Scenario: Тайминги фаз в логе команды
+
+- **GIVEN** завершённый `trc parse` сессии
+- **WHEN** открывается лог команды за текущий день
+- **THEN** для команды присутствует разбивка времени по фазам: заголовок, декодирование, сериализация, запись в БД (с числом батчей)
 
 ### Requirement: Генерация словаря XEL-событий из CSV
 
@@ -171,4 +192,4 @@
 - Execution-слой `internal/trcsvc/runtime.go` — общая точка входа для CLI (`cmd/trc.go`) и MCP-инструментов `codebase_trc_*`; устраняет дублирование оркестрации. Парсинг специфицирован здесь; сохранение сессий и fallback при недоступной БД — в `trc-analysis/trc-storage`; транспорт MCP — в `mcp-server/mcp-transport-tools`.
 - `xel_event_map_generated.go` — сгенерированный файл; обновляется через `go generate` (запуск `gen_xel_mapping.go`), не правится руками
 - Streaming-парсинг (`parseEventsStreamingCB`/`ParseFileToDB`) — критичен для больших .trc (миллионы событий): без него парсер упирался бы в память
-- JSON-санитайзинг `\0x00` байт перед записью в `trc_events.params` (JSONB) — PostgreSQL `jsonb` не принимает `\0x00`
+- JSON-санитайзинг `\0x00` байт перед записью в `trc_events.params` (JSON-текст, TEXT) — PostgreSQL не принимает `\0x00` в текстовых значениях (и в jsonb в том числе)

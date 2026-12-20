@@ -1,12 +1,13 @@
 package trc
 
 import (
-	"bufio"
 	"context"
 	"fmt"
+	"github.com/codebase/internal/util"
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/codebase/internal/store"
 )
@@ -28,6 +29,7 @@ import (
 //
 // Возвращает ID созданной сессии и общее количество событий.
 func ParseFileToDB(ctx context.Context, path, sessionName string, db *store.DB) (sessionID int64, totalEvents int, err error) {
+	t0 := time.Now()
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, 0, fmt.Errorf("trc: open %s: %w", path, err)
@@ -63,9 +65,8 @@ func ParseFileToDB(ctx context.Context, path, sessionName string, db *store.DB) 
 	}()
 
 	// Читаем буфер для детекции формата.
-	const headerBufSize = 65536
-	headerBuf := make([]byte, 0, headerBufSize)
-	chunk := make([]byte, headerBufSize)
+	headerBuf := make([]byte, 0, trcHeaderBufSize)
+	chunk := make([]byte, trcHeaderBufSize)
 	n, err := io.ReadFull(f, chunk)
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return 0, 0, fmt.Errorf("trc: read %s: %w", path, err)
@@ -80,14 +81,12 @@ func ParseFileToDB(ctx context.Context, path, sessionName string, db *store.DB) 
 		fileSize = fi.Size()
 	}
 
-	// Общие переменные для заголовка и source_format.
-	var h *TraceHeader
-	var sourceFormat string
-
 	// Создаём сессию с placeholder-значениями (total_events=0, пустой
 	// заголовок). После парсинга обновим real header + total_events.
-	// Сессия должна существовать ДО парсинга, т.к. flushBatch вставляет
-	// события с foreign key на session_id.
+	// Сессия должна существовать ДО парсинга: события вставляются с её
+	// session_id (FK на trc_sessions снят в схеме v15 — порядок держит
+	// приложение), а при обрыве загрузки сессия-обрывок остаётся владельцем
+	// уже вставленных событий до своего удаления.
 	insertErr := db.QueryRowContext(ctx,
 		`INSERT INTO trc_sessions (file_path, session_name, file_size, total_events, provider_name, server_name, major_version, minor_version, build_number, source_format)
 		 VALUES ($1, $2, $3, 0, '', '', 0, 0, 0, 'trc_binary') RETURNING id`,
@@ -103,107 +102,38 @@ func ParseFileToDB(ctx context.Context, path, sessionName string, db *store.DB) 
 		return 0, 0, fmt.Errorf("failed to get base id: %w", err)
 	}
 
-	// Подготовка общих компонентов streaming-записи.
-	tracker := NewIncrementalParentTracker()
-	batch := make([]TRCEvent, 0, trcBatchSize)
-	var parseErr error
-
-	flushBatch := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		if err := insertTRCEvents(ctx, db, batch, sessionID, baseID); err != nil {
+	// Конвейер (change speedup-session-load, см. loadPipeline): разбор батча
+	// N+1 перекрывает запись батча N; результат (id, parent_id, depth)
+	// идентичен последовательному пути — копия события попадает в батч в
+	// момент callback'а. Заголовок и totalEvents пишет продюсер; читаются
+	// они после завершения run.
+	phases := &loadPhases{started: t0}
+	pipe := newLoadPipeline(ctx, phases)
+	var h *TraceHeader
+	produce := func(cb func(ev *TRCEvent) error) error {
+		header, err := parseWithCallback(f, path, fmtDetected, headerBuf, chunk, n, cb, phases)
+		h = header
+		return err
+	}
+	write := func(batch []TRCEvent) error {
+		if err := insertTRCEventsTimed(ctx, db, batch, sessionID, baseID, phases); err != nil {
 			return fmt.Errorf("failed to insert trc_events batch: %w", err)
 		}
-		batch = batch[:0]
 		return nil
 	}
-
-	cb := func(ev *TRCEvent) error {
-		tracker.Process(ev)
-		batch = append(batch, *ev)
-		totalEvents++
-		if len(batch) >= trcBatchSize {
-			return flushBatch()
-		}
-		return nil
-	}
-
-	switch fmtDetected {
-	case FormatXML:
-		sourceFormat = "trc_xml"
-		// Перематываем в начало — parseXMLReaderCB читает с BOM.
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return 0, 0, fmt.Errorf("trc: seek %s: %w", path, err)
-		}
-		h, parseErr = parseXMLReaderCB(f, cb)
-
-	case FormatXEL:
-		sourceFormat = "xel"
-		// XEL требует произвольного доступа — читаем весь файл в память.
-		// Для очень больших .xel это известное ограничение формата
-		// (dictionary-блок, маркеры, TLV — не single-pass).
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return 0, 0, fmt.Errorf("trc: seek %s: %w", path, err)
-		}
-		data, rerr := io.ReadAll(f)
-		if rerr != nil {
-			return 0, 0, fmt.Errorf("trc: read %s: %w", path, rerr)
-		}
-		xelHdr, herr := parseXELHeader(data)
-		if herr != nil {
-			return 0, 0, fmt.Errorf("trc: parse xel header %s: %w", path, herr)
-		}
-		h = &TraceHeader{EventClasses: map[int]*EventClassSchema{}}
-		parseErr = parseXELCB(data, xelHdr, cb)
-
-	default: // FormatBinary
-		sourceFormat = "trc_binary"
-		// Парсим заголовок из headerBuf (дочитываем если нужно).
-		h, err = ParseHeader(headerBuf)
-		if err != nil {
-			if len(headerBuf) < headerBufSize && n == headerBufSize {
-				return 0, 0, fmt.Errorf("trc: parse header %s: %w", path, err)
-			}
-			for len(headerBuf) < 1<<20 {
-				nn, rerr := io.ReadFull(f, chunk)
-				headerBuf = append(headerBuf, chunk[:nn]...)
-				if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
-					return 0, 0, fmt.Errorf("trc: read %s: %w", path, rerr)
-				}
-				h, err = ParseHeader(headerBuf)
-				if err == nil {
-					break
-				}
-				if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
-					break
-				}
-			}
-			if err != nil {
-				return 0, 0, fmt.Errorf("trc: parse header %s: %w", path, err)
-			}
-		}
-		// Позиционируемся на EventsOffset.
-		if _, err := f.Seek(int64(h.EventsOffset), io.SeekStart); err != nil {
-			return 0, 0, fmt.Errorf("trc: seek %s: %w", path, err)
-		}
-		r := bufio.NewReaderSize(f, 1<<20)
-		parseErr = parseEventsStreamingCB(r, cb)
-	}
+	produceErr, writeErr := pipe.run(produce, write)
+	totalEvents = pipe.totalEvents
+	util.Diag.Printf("trc: load phases %s", phases.format(time.Since(t0), totalEvents))
 
 	// Если парсинг завершился с ошибкой — возвращаем (сессия уже создана,
 	// вызывающая сторона знает sessionID для очистки).
-	if parseErr != nil {
-		return sessionID, totalEvents, fmt.Errorf("trc: parse events %s: %w", path, parseErr)
+	if writeErr != nil {
+		return sessionID, totalEvents, writeErr
 	}
-
-	// Flush remaining pendingCompleted buffers (Completed-only SPID fallback).
-	tracker.Flush()
-
-	// Вставляем остаток батча.
-	if err := flushBatch(); err != nil {
-		return sessionID, totalEvents, err
+	if produceErr != nil {
+		return sessionID, totalEvents, fmt.Errorf("trc: parse events %s: %w", path, produceErr)
 	}
+	sourceFormat := sourceFormatOf(fmtDetected)
 
 	// Синхронизируем sequence после вставки с явными id.
 	if err := syncSequence(ctx, db); err != nil {
@@ -222,5 +152,6 @@ func ParseFileToDB(ctx context.Context, path, sessionName string, db *store.DB) 
 		return sessionID, totalEvents, fmt.Errorf("failed to update trc_sessions: %w", err)
 	}
 
+	analyzeAfterLoad(ctx, db)
 	return sessionID, totalEvents, nil
 }

@@ -5,12 +5,50 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/codebase/internal/util"
 	"strings"
 	"time"
 
 	"github.com/codebase/internal/store"
 	"github.com/lib/pq"
 )
+
+// analyzeSessionTables обновляет статистику семи таблиц RTI-сессии после
+// успешной загрузки (авто-ANALYZE таблиц-приёмников отключён порогами,
+// схема v15). Best-effort: ошибка шага пишется в лог и НЕ отменяет загрузку
+// (хеш сессии проставляется сервисным слоем после возврата — проброс ошибки
+// превратил бы полную сессию в «обрывок» и породил дубль при повторном parse).
+// Переопределяется тестами (имитация ошибки шага).
+var analyzeSessionTables = func(ctx context.Context, db *store.DB) error {
+	_, err := db.ExecContext(ctx, `ANALYZE rti_sessions, rti_calls, rti_params, rti_checkpoints, rti_blog_blocks, rti_blog_tables, rti_client_events`)
+	return err
+}
+
+// AnalyzeSessionTablesForTest — доступ тестов из других пакетов к seam'у
+// шага ANALYZE (в production — ANALYZE семи таблиц сессии). Только для тестов:
+// мутабельный глобал без синхронизации — тесты с ним не параллелить.
+func AnalyzeSessionTablesForTest(f func(ctx context.Context, db *store.DB) error) (restore func()) {
+	prev := analyzeSessionTables
+	analyzeSessionTables = f
+	return func() { analyzeSessionTables = prev }
+}
+
+// analyzeAfterLoad — общий best-effort вызов шага ANALYZE с логом длительности.
+func analyzeAfterLoad(ctx context.Context, db *store.DB) {
+	if err := ctx.Err(); err != nil {
+		// Отмена после успешной загрузки: шаг пропускается с предупреждением
+		// (спека: ошибка или отмена шага — предупреждение в лог), сессия
+		// считается сохранённой.
+		util.Diag.Printf("rti: ANALYZE session tables after load skipped: %v", err)
+		return
+	}
+	start := time.Now()
+	if err := analyzeSessionTables(ctx, db); err != nil {
+		util.Diag.Printf("rti: ANALYZE session tables after load skipped: %v", err)
+		return
+	}
+	util.Diag.Printf("rti: ANALYZE session tables after load in %s", time.Since(start).Round(time.Millisecond))
+}
 
 // SaveSession сохраняет результат парсинга RTI-лога в БД.
 // Возвращает ID созданной сессии.
@@ -59,6 +97,7 @@ func SaveSession(ctx context.Context, db *store.DB, result *RTIParseResult, file
 		return 0, fmt.Errorf("failed to insert rti_client_events: %w", err)
 	}
 
+	analyzeAfterLoad(ctx, db)
 	return sessionID, nil
 }
 
@@ -156,7 +195,9 @@ func FindSessionIDsByName(ctx context.Context, db *store.DB, name string) ([]int
 }
 
 // clientEventPayload — типизированные данные клиентского события, сериализуемые
-// в колонку payload (JSONB) rti_client_events. Общие поля (timestamp, category,
+// в колонку payload (JSONB — остаётся: его читают SQL-запросы, например
+// payload->>'error_text', в отличие от снимков trc_events) rti_client_events.
+// Общие поля (timestamp, category,
 // class_name, method_name, pid, kind и т.д.) хранятся в отдельных колонках.
 type clientEventPayload struct {
 	BPL        []RTIBPLModule     `json:"bpl,omitempty"`

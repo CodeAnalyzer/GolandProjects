@@ -169,8 +169,14 @@ Arguments:
 		}
 		defer db.Close()
 
-		if err := db.InitSchema(); err != nil {
+		// Схема — с контекстом команды: поблочная миграция (ALTER TABLE с
+		// переписыванием таблиц) может занимать минуты, Ctrl+C обязан
+		// прерывать её на границе таблицы, а не ждать окончания.
+		if err := db.InitSchemaCtx(ctx); err != nil {
 			fmt.Printf("failed\n")
+			if errors.Is(err, context.Canceled) {
+				return fmt.Errorf("schema initialization cancelled: %w", err)
+			}
 			return fmt.Errorf("failed to init schema: %w", err)
 		}
 		fmt.Printf("done\r%s\r", strings.Repeat(" ", 64))

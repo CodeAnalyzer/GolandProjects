@@ -1,0 +1,281 @@
+package trc
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"time"
+)
+
+// trcHeaderBufSize — размер стартового чтения файла для детекции формата
+// и разбора заголовка бинарного трейса.
+const trcHeaderBufSize = 65536
+
+// loadPhases — тайминги фаз загрузки для лога команды (change
+// speedup-session-load). Фазы продюсера (header, firstEvent, decode) и
+// потребителя (serialize, copy) пишутся разными горутинами в разные поля;
+// итог читается после завершения run (happens-before через канал исхода).
+//
+// decode — время парсера МЕЖДУ callback'ами, без времени самих
+// callback'ов: в callback синхронно выполняются трекер родителя, накопление
+// батча и передача его потребителю, и иначе flush батча попадал бы в
+// «декодирование», искажая раскладку.
+type loadPhases struct {
+	started      time.Time // вход в ParseFileToDB
+	parseStart   time.Time // начало разбора событий (после заголовка)
+	headerNs     int64
+	firstEventNs int64
+	decodeNs     int64
+	serializeNs  int64
+	copyNs       int64
+	batches      int
+	seenFirst    bool
+	lastExit     time.Time
+}
+
+// beginParse фиксирует конец фазы заголовка.
+func (p *loadPhases) beginParse(now time.Time) {
+	p.headerNs = int64(now.Sub(p.started))
+	p.parseStart = now
+}
+
+// enterCallback — вход в callback события: первое событие завершает фазу
+// «до первого события», последующие относят промежуток после прошлого
+// выхода к декодированию.
+func (p *loadPhases) enterCallback(now time.Time) {
+	if !p.seenFirst {
+		p.seenFirst = true
+		p.firstEventNs = int64(now.Sub(p.parseStart))
+		return
+	}
+	if !p.lastExit.IsZero() {
+		p.decodeNs += int64(now.Sub(p.lastExit))
+	}
+}
+
+// exitCallback — выход из callback события.
+func (p *loadPhases) exitCallback(now time.Time) { p.lastExit = now }
+
+// addCopy учитывает время записи батча (сериализация + COPY) потребителем;
+// nil — вызов без учёта времени.
+func (p *loadPhases) addCopy(serialize, copy time.Duration) {
+	if p == nil {
+		return
+	}
+	p.serializeNs += int64(serialize)
+	p.copyNs += int64(copy)
+	p.batches++
+}
+
+// format — одна строка с разбивкой фаз для лога команды; total — время
+// работы конвейера (в конвейерном режиме decode перекрывается с copy, поэтому
+// сумма фаз может превышать total).
+func (p *loadPhases) format(total time.Duration, events int) string {
+	ms := func(ns int64) int64 {
+		if ns <= 0 {
+			return 0
+		}
+		return ns / int64(time.Millisecond)
+	}
+	return fmt.Sprintf("header=%dms first_event=%dms decode=%dms serialize=%dms copy=%dms batches=%d events=%d pipeline=%dms",
+		ms(p.headerNs), ms(p.firstEventNs), ms(p.decodeNs), ms(p.serializeNs), ms(p.copyNs), p.batches, events, ms(int64(total)))
+}
+
+// sourceFormatOf — source_format сессии по детектированному формату.
+func sourceFormatOf(fmtDetected Format) string {
+	switch fmtDetected {
+	case FormatXML:
+		return "trc_xml"
+	case FormatXEL:
+		return "xel"
+	default:
+		return "trc_binary"
+	}
+}
+
+// loadPipeline — конвейер загрузки TRC: продюсер (разбор + трекер родителя
+// + накопление батча) и потребитель (сериализация + COPY) работают
+// параллельно через канал глубины 2 — разбор батча N+1 перекрывает запись
+// батча N; пиковая память — ~3 батча. Копия события попадает в батч в момент
+// callback'а, как и в прежнем последовательном пути (tracker.Process →
+// копия → позже flushPendingCompleted), поэтому результат (id, parent_id,
+// depth) идентичен. totalEvents и фазы пишет только продюсер; потребитель
+// читает их после получения исхода продюсера.
+type loadPipeline struct {
+	ctx         context.Context
+	cancel      context.CancelFunc
+	batches     chan []TRCEvent
+	outcome     chan error
+	phases      *loadPhases
+	tracker     *IncrementalParentTracker
+	batch       []TRCEvent
+	totalEvents int
+}
+
+func newLoadPipeline(ctx context.Context, phases *loadPhases) *loadPipeline {
+	pipelineCtx, cancel := context.WithCancel(ctx)
+	return &loadPipeline{
+		ctx:     pipelineCtx,
+		cancel:  cancel,
+		batches: make(chan []TRCEvent, 2),
+		outcome: make(chan error, 1),
+		phases:  phases,
+		tracker: NewIncrementalParentTracker(),
+		batch:   make([]TRCEvent, 0, trcBatchSize),
+	}
+}
+
+// callback вызывается парсером на каждое событие (в горутине продюсера).
+// Первая инструкция — проверка отмены конвейера: после ошибки записи
+// потребитель отменяет ctx, и продюсер останавливается на ближайшем
+// callback (а не на «конкурентном» select с готовым каналом).
+func (p *loadPipeline) callback(ev *TRCEvent) error {
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	p.phases.enterCallback(time.Now())
+	p.tracker.Process(ev)
+	p.batch = append(p.batch, *ev)
+	p.totalEvents++
+	if len(p.batch) >= trcBatchSize {
+		if err := p.emit(); err != nil {
+			return err
+		}
+	}
+	p.phases.exitCallback(time.Now())
+	return nil
+}
+
+// emit передаёт накопленный батч потребителю; при остановке конвейера
+// (ошибка записи у потребителя) возвращает ошибку контекста — парсер
+// завершает разбор, не оставляя продюсер висеть на канале. Проверка ctx
+// до select исключает победу отправки над Done, когда готовы оба.
+func (p *loadPipeline) emit() error {
+	if len(p.batch) == 0 {
+		return nil
+	}
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	b := p.batch
+	p.batch = make([]TRCEvent, 0, trcBatchSize)
+	select {
+	case p.batches <- b:
+		return nil
+	case <-p.ctx.Done():
+		return p.ctx.Err()
+	}
+}
+
+// run запускает продюсер (produce вызывает cb на каждое событие) и выполняет
+// потребителя (write — по одному полному батчу) до завершения продюсера.
+// После успешного разбора продюсер вызывает tracker.Flush (fallback
+// completed-only SPID) и передаёт остаток батча. Ошибка write отменяет
+// конвейер: продюсер останавливается на ближайшем callback/emit, а
+// оставшиеся в канале батчи дренируются уже без вызова write (никакой
+// сериализации и COPY после первой ошибки); обе ошибки возвращаются
+// (writeErr — первичная). run не возвращается, пока горутина продюсера
+// не завершилась.
+func (p *loadPipeline) run(produce func(cb func(ev *TRCEvent) error) error, write func(batch []TRCEvent) error) (produceErr, writeErr error) {
+	defer p.cancel()
+	go func() {
+		defer close(p.batches)
+		err := produce(p.callback)
+		if err == nil {
+			p.tracker.Flush()
+			err = p.emit()
+		}
+		p.outcome <- err
+	}()
+	for b := range p.batches {
+		if writeErr != nil {
+			continue // дренируем без записи
+		}
+		if err := write(b); err != nil {
+			writeErr = err
+			p.cancel()
+		}
+	}
+	produceErr = <-p.outcome
+	return produceErr, writeErr
+}
+
+// parseWithCallback разбирает события файла выбранного по сигнатуре формата,
+// вызывая cb на каждое событие (без накопления событий в памяти). Ошибки
+// заголовка и чтения возвращаются ошибкой; phases.beginParse фиксирует
+// границу фазы заголовка. Файл f читается только внутри этой функции —
+// вызывается в горутине продюсера.
+func parseWithCallback(f *os.File, path string, fmtDetected Format, headerBuf, chunk []byte, n int, cb func(ev *TRCEvent) error, phases *loadPhases) (*TraceHeader, error) {
+	switch fmtDetected {
+	case FormatXML:
+		// Перематываем в начало — parseXMLReaderCB читает с BOM. Разбор
+		// XML-заголовка идёт внутри reader'а и попадает в first_event/decode,
+		// а не в header: для XML header = детекция формата и seek.
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("trc: seek %s: %w", path, err)
+		}
+		phases.beginParse(time.Now())
+		return parseXMLReaderCB(f, cb)
+
+	case FormatXEL:
+		// XEL требует произвольного доступа — читаем весь файл в память.
+		// Для очень больших .xel это известное ограничение формата
+		// (dictionary-блок, маркеры, TLV — не single-pass). Чтение файла и
+		// разбор заголовка XEL — часть фазы разбора (first_event), а не
+		// header: beginParse стоит до ReadAll.
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("trc: seek %s: %w", path, err)
+		}
+		phases.beginParse(time.Now())
+		data, rerr := io.ReadAll(f)
+		if rerr != nil {
+			return nil, fmt.Errorf("trc: read %s: %w", path, rerr)
+		}
+		xelHdr, herr := parseXELHeader(data)
+		if herr != nil {
+			return nil, fmt.Errorf("trc: parse xel header %s: %w", path, herr)
+		}
+		if err := parseXELCB(data, xelHdr, cb); err != nil {
+			return nil, err
+		}
+		return &TraceHeader{EventClasses: map[int]*EventClassSchema{}}, nil
+
+	default: // FormatBinary
+		// Парсим заголовок из headerBuf (дочитываем если нужно).
+		h, err := ParseHeader(headerBuf)
+		if err != nil {
+			if len(headerBuf) < trcHeaderBufSize && n == trcHeaderBufSize {
+				return nil, fmt.Errorf("trc: parse header %s: %w", path, err)
+			}
+			for len(headerBuf) < 1<<20 {
+				nn, rerr := io.ReadFull(f, chunk)
+				headerBuf = append(headerBuf, chunk[:nn]...)
+				if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+					return nil, fmt.Errorf("trc: read %s: %w", path, rerr)
+				}
+				h, err = ParseHeader(headerBuf)
+				if err == nil {
+					break
+				}
+				if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+					break
+				}
+			}
+			if err != nil {
+				return nil, fmt.Errorf("trc: parse header %s: %w", path, err)
+			}
+		}
+		// Позиционируемся на EventsOffset.
+		if _, err := f.Seek(int64(h.EventsOffset), io.SeekStart); err != nil {
+			return nil, fmt.Errorf("trc: seek %s: %w", path, err)
+		}
+		r := bufio.NewReaderSize(f, 1<<20)
+		phases.beginParse(time.Now())
+		if err := parseEventsStreamingCB(r, cb); err != nil {
+			return nil, err
+		}
+		return h, nil
+	}
+}

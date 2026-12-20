@@ -118,7 +118,8 @@ func executeParseDB(ctx context.Context, db *store.DB, filePath, explicitName st
 	}
 
 	// Хеш и use_count = 1 проставляются последним шагом: сессия вставляется до
-	// парсинга (нужна для FK), при ошибке разбора file_hash остаётся NULL —
+	// парсинга (события ссылаются на её id; FK на trc_sessions снят в схеме v15 —
+	// порядок держит приложение), при ошибке разбора file_hash остаётся NULL —
 	// сессия не попадает в кэш reuse.
 	if err := trc.SetSessionHash(ctx, db, sessionID, fileHash, trc.ParserVersion); err != nil {
 		if !store.IsUniqueViolation(err) {
@@ -336,7 +337,7 @@ func trcEventViewsFromRows(rows []trc.TRCEventRow) []TRCEventView {
 
 // ExecuteEvents возвращает страницу событий с фильтрацией по правилам единой
 // модели фильтров: saved-session — серверно (включая keyset-пагинацию и
-// short-проекцию без JSONB), file-mode — эквивалентно в памяти с курсором
+// short-проекцию без params/columns), file-mode — эквивалентно в памяти с курсором
 // EventIndex+1. filtered_count возвращается на каждой странице; total_count —
 // только на первой (AfterID nil).
 func ExecuteEvents(ctx context.Context, db *store.DB, p EventsParams) (*EventsResult, error) {

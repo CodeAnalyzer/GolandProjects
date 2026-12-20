@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/codebase/internal/util"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,45 @@ import (
 	"github.com/codebase/internal/store"
 	"github.com/lib/pq"
 )
+
+// analyzeEventsTable обновляет статистику trc_events после успешной загрузки
+// сессии (авто-ANALYZE таблиц-приёмников отключён порогами, схема v15):
+// планировщик получает актуальные reltuples — после TRUNCATE нулевые
+// статистики ведут к seq scan на гигабайтах. Best-effort: ошибка шага
+// пишется в лог и НЕ отменяет загрузку — хеш сессии проставляется сервисным
+// слоем после возврата из store, и проброс ошибки превратил бы полную
+// сессию в «обрывок» без хеша (повторный parse создал бы дубль).
+// Переопределяется тестами (имитация ошибки шага).
+var analyzeEventsTable = func(ctx context.Context, db *store.DB) error {
+	_, err := db.ExecContext(ctx, `ANALYZE trc_events`)
+	return err
+}
+
+// AnalyzeEventsTableForTest — доступ тестов из других пакетов к seam'у
+// шага ANALYZE (в production — ANALYZE trc_events). Только для тестов:
+// мутабельный глобал без синхронизации — тесты с ним не параллелить.
+func AnalyzeEventsTableForTest(f func(ctx context.Context, db *store.DB) error) (restore func()) {
+	prev := analyzeEventsTable
+	analyzeEventsTable = f
+	return func() { analyzeEventsTable = prev }
+}
+
+// analyzeAfterLoad — общий best-effort вызов шага ANALYZE с логом длительности.
+func analyzeAfterLoad(ctx context.Context, db *store.DB) {
+	if err := ctx.Err(); err != nil {
+		// Отмена после успешной загрузки: шаг пропускается с предупреждением
+		// (спека: ошибка или отмена шага — предупреждение в лог), сессия
+		// считается сохранённой.
+		util.Diag.Printf("trc: ANALYZE trc_events after load skipped: %v", err)
+		return
+	}
+	start := time.Now()
+	if err := analyzeEventsTable(ctx, db); err != nil {
+		util.Diag.Printf("trc: ANALYZE trc_events after load skipped: %v", err)
+		return
+	}
+	util.Diag.Printf("trc: ANALYZE trc_events after load in %s", time.Since(start).Round(time.Millisecond))
+}
 
 // SaveSession сохраняет результат разбора .trc файла в БД. Возвращает ID
 // созданной сессии.
@@ -46,15 +86,18 @@ func SaveSession(ctx context.Context, db *store.DB, result *TRCParseResult, file
 		return 0, fmt.Errorf("failed to sync sequence: %w", err)
 	}
 
+	analyzeAfterLoad(ctx, db)
 	return sessionID, nil
 }
 
 // insertTRCEvents батчево вставляет события через pq.CopyIn. Часто
 // встречающиеся колонки (SPID, DatabaseID, StartTime, ...) раскладываются в
 // отдельные поля trc_events для удобной фильтрации/сортировки; полный набор
-// декодированных Columns сохраняется целиком как JSONB (аналог
-// clientEventPayload в internal/rti/store.go) — без потери данных для
-// колонок, не вынесенных в отдельные поля.
+// декодированный Columns сохраняется целиком как JSON-текст (TEXT, схема v15;
+// ранее JSONB — серверная конвертация при вставке не давала пользы: снимок
+// читает только Go через unmarshalColumns). Аналог clientEventPayload в
+// internal/rti/store.go — без потери данных для колонок, не вынесенных в
+// отдельные поля.
 //
 // parent_id вычисляется в ComputeParentIDs (tree.go) / IncrementalParentTracker
 // (parent_tracker.go) как 0-based индекс родительского события в потоке.
@@ -75,19 +118,28 @@ func SetBatchSize(size int) {
 }
 
 func insertTRCEvents(ctx context.Context, db *store.DB, events []TRCEvent, sessionID int64, baseID int64) error {
+	return insertTRCEventsTimed(ctx, db, events, sessionID, baseID, nil)
+}
+
+// insertTRCEventsTimed — insertTRCEvents с учётом времени фаз записи
+// (phases != nil у потребителя конвейера ParseFileToDB; nil — без учёта).
+func insertTRCEventsTimed(ctx context.Context, db *store.DB, events []TRCEvent, sessionID int64, baseID int64, phases *loadPhases) error {
 	if len(events) == 0 {
 		return nil
 	}
 
 	// Фаза 1: параллельная JSON-сериализация (CPU-bound, независима между событиями)
+	serializeStart := time.Now()
 	columnsJSONs := make([][]byte, len(events))
 	paramsJSONs := make([]interface{}, len(events))
 	if err := serializeParallel(events, columnsJSONs, paramsJSONs); err != nil {
 		return fmt.Errorf("serialize trc events: %w", err)
 	}
+	serializeTime := time.Since(serializeStart)
 
 	// Фаза 2: последовательный COPY IN (pq.CopyIn не потокобезопасен)
 	// Батчами по trcBatchSize событий, каждая батч — отдельная транзакция.
+	copyStart := time.Now()
 	for batchStart := 0; batchStart < len(events); batchStart += trcBatchSize {
 		if ctx.Err() != nil {
 			return fmt.Errorf("insert trc_events cancelled: %w", ctx.Err())
@@ -159,6 +211,7 @@ func insertTRCEvents(ctx context.Context, db *store.DB, events []TRCEvent, sessi
 		}
 	}
 
+	phases.addCopy(serializeTime, time.Since(copyStart))
 	return nil
 }
 
@@ -181,7 +234,7 @@ func syncSequence(ctx context.Context, db *store.DB) error {
 }
 
 // jsonColumn — сериализуемое представление одной декодированной колонки
-// события (используется для JSONB-снапшота всех колонок в trc_events.columns
+// события (используется для JSON-снапшота всех колонок в trc_events.columns
 // и для восстановления через LoadEvents).
 type jsonColumn struct {
 	Type  string `json:"type"`
@@ -198,7 +251,8 @@ func marshalColumns(columns map[int]any) ([]byte, error) {
 		key := strconv.Itoa(id)
 		switch val := v.(type) {
 		case string:
-			// PostgreSQL jsonb не принимает нулевые байты (0x00) в строках.
+			// PostgreSQL не принимает нулевые байты (0x00) в текстовых значениях
+			// — в том числе внутри JSON-текста params/columns.
 			out[key] = jsonColumn{"string", strings.ReplaceAll(val, "\x00", "")}
 		case int32:
 			out[key] = jsonColumn{"int32", val}
@@ -461,8 +515,9 @@ func FindSessionIDsByName(ctx context.Context, db *store.DB, name string) ([]int
 // Использует trcBatchSize (настраивается через SetBatchSize).
 
 // DeleteSession удаляет сессию по ID. Сначала батчами удаляются trc_events
-// (чтобы избежать длительного CASCADE-удаления в одной транзакции), затем
-// удаляется сама сессия.
+// (чтобы избежать длительного удаления миллионов строк в одной транзакции),
+// затем удаляется сама сессия. FK trc_events → trc_sessions снят (схема v15):
+// порядок «события раньше сессии» — ответственность приложения.
 func DeleteSession(ctx context.Context, db *store.DB, sessionID int64) error {
 	return deleteSessionIDs(ctx, db, []int64{sessionID})
 }
@@ -495,7 +550,7 @@ func deleteSessionData(ctx context.Context, db *store.DB, sessionID int64) error
 			break
 		}
 	}
-	// Удаление сессии (CASCADE уже нечего удалять)
+	// Удаление сессии (события уже удалены батчами выше; FK нет)
 	_, err := db.ExecContext(ctx, `DELETE FROM trc_sessions WHERE id = $1`, sessionID)
 	return err
 }
@@ -584,7 +639,7 @@ func PruneSessionsOlderThan(ctx context.Context, db *store.DB, cutoff time.Time)
 }
 
 // LoadEvents загружает события сессии из БД, восстанавливая полный набор
-// декодированных Columns из JSONB-снапшота (см. marshalColumns).
+// декодированных Columns из JSON-снапшота (см. marshalColumns).
 func LoadEvents(ctx context.Context, db *store.DB, sessionID int64) ([]TRCEvent, error) {
 	rows, err := db.QueryContext(ctx,
 		`SELECT id, event_class, event_name, procedure, duration_ms, params, columns,
@@ -754,7 +809,7 @@ func LoadEventsFiltered(ctx context.Context, db *store.DB, sessionID int64, f TR
 }
 
 // TRCEventRow — компактное представление события, прочитанное только из
-// выделенных колонок trc_events (без params/columns JSONB). SPID=0 означает
+// выделенных колонок trc_events (без params/columns). SPID=0 означает
 // NULL spid. Используется для short-формата списка событий.
 type TRCEventRow struct {
 	ID         int64
@@ -775,7 +830,7 @@ type EventRowsPage struct {
 }
 
 // LoadEventRowsFiltered загружает страницу short-строк (только выделенные
-// колонки, без чтения params/columns JSONB) с той же фильтрацией, keyset-курсором
+// колонки, без чтения params/columns) с той же фильтрацией, keyset-курсором
 // и семантикой limit+1, что и LoadEventsFiltered.
 func LoadEventRowsFiltered(ctx context.Context, db *store.DB, sessionID int64, f TRCEventFilter, limit int) (*EventRowsPage, error) {
 	if limit <= 0 {
