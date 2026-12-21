@@ -919,14 +919,14 @@ func buildToolRegistry(db *store.DB) map[string]registeredTool {
 			},
 		},
 		"codebase_rti_list": {
-			Definition: toolDefinition{Name: "codebase_rti_list", Description: "List saved RTI parsing sessions from the database, ordered by most recent first. Returns session ID, session name, file path, call counts, error counts, file size, and parse timestamp.", InputSchema: objectSchema(map[string]interface{}{"limit": intProp("Max sessions to return (default 20)")})},
+			Definition: toolDefinition{Name: "codebase_rti_list", Description: "List saved RTI parsing sessions from the database, ordered by most recent first. Returns session ID, session name, file path, call counts, error counts, file size, and parse timestamp. Sessions with an interrupted deletion are shown with deleting=true and deleting_since.", InputSchema: objectSchema(map[string]interface{}{"limit": intProp("Max sessions to return (default 20)")})},
 			Handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
 				limit := optionalLimit(args)
 				return rtisvc.ExecuteList(ctx, db, limit)
 			},
 		},
 		"codebase_rti_summary": {
-			Definition: toolDefinition{Name: "codebase_rti_summary", Description: "Get summary statistics for an RTI session: total calls, errors, max nest level, unparsed lines, top 10 slowest calls. Requires either a saved session ID or a file path to parse on the fly.", InputSchema: objectSchema(map[string]interface{}{"session_id": intProp("Saved session ID"), "file_path": stringProp("Or: path to .rti file to parse on the fly")})},
+			Definition: toolDefinition{Name: "codebase_rti_summary", Description: "Get summary statistics for an RTI session: total calls, errors, max nest level, unparsed lines, top 10 slowest calls. Requires either a saved session ID or a file path to parse on the fly. For a session marked as deleting, the response includes deleting=true and deleting_since, and aggregates may be incomplete.", InputSchema: objectSchema(map[string]interface{}{"session_id": intProp("Saved session ID"), "file_path": stringProp("Or: path to .rti file to parse on the fly")})},
 			Handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
 				sessionID, _ := optionalInt64(args, "session_id")
 				filePath, _ := optionalString(args, "file_path")
@@ -1025,7 +1025,7 @@ func buildToolRegistry(db *store.DB) map[string]registeredTool {
 			},
 		},
 		"codebase_rti_delete": {
-			Definition: toolDefinition{Name: "codebase_rti_delete", Description: "Delete saved RTI sessions by session_id or by exact session name (mutually exclusive). Respects the session use counter: when use_count > 1 the session is shared — delete only decrements use_count (response: deleted=false, decremented=true, use_count = remaining) and the session stays reusable; the session is permanently deleted only when use_count <= 1. Pass hard=true to delete permanently regardless of use_count (force re-parse: hard delete + parse). Deleting by name processes each matching session independently and returns deleted_count, session_ids (permanently deleted) and decremented_ids. Cascades to delete all associated calls, parameters, checkpoints, blog data, and client events on permanent deletion.", InputSchema: objectSchema(map[string]interface{}{"session_id": intProp("Session ID to delete"), "name": stringProp("Or: exact session name to delete (all matches)"), "hard": boolProp("Delete permanently regardless of use_count (default: decrement when shared)")})},
+			Definition: toolDefinition{Name: "codebase_rti_delete", Description: "Delete saved RTI sessions by session_id or by exact session name (mutually exclusive). Respects the session use counter: when use_count > 1 the session is shared — delete only decrements use_count (response: deleted=false, decremented=true, use_count = remaining) and the session stays reusable; the session is permanently deleted only when use_count <= 1. Pass hard=true to delete permanently regardless of use_count (force re-parse: hard delete + parse). Deleting by name processes each matching session independently and returns deleted_count, session_ids (permanently deleted) and decremented_ids. Cascades to delete all associated calls, parameters, checkpoints, blog data, and client events on permanent deletion. An interrupted deletion leaves the session marked as deleting (deleting_since set, file_hash released) with deleting=true in list/summary; retry delete or prune to finish it, and a marked session is always permanently deleted regardless of use_count or hard.", InputSchema: objectSchema(map[string]interface{}{"session_id": intProp("Session ID to delete"), "name": stringProp("Or: exact session name to delete (all matches)"), "hard": boolProp("Delete permanently regardless of use_count (default: decrement when shared)")})},
 			Handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
 				sessionID, err := optionalInt64(args, "session_id")
 				if err != nil {
@@ -1039,11 +1039,21 @@ func buildToolRegistry(db *store.DB) map[string]registeredTool {
 				if err != nil {
 					return nil, err
 				}
-				return rtisvc.ExecuteDelete(ctx, db, rtisvc.DeleteParams{SessionID: sessionID, Name: name, Hard: hard})
+				params := rtisvc.DeleteParams{SessionID: sessionID, Name: name, Hard: hard}
+				// Фаза планирования: лёгкий расчёт N по метаданным, вне
+				// write-бюджета. Решение «декремент или удаление» принимается
+				// атомарно при исполнении.
+				n, err := rtisvc.SessionWriteTargetCount(ctx, db, params)
+				if err != nil {
+					return nil, err
+				}
+				ctx, cancel := withSessionWriteBudget(ctx, rtiSessionWriteTimeout(config.Get(), n))
+				defer cancel()
+				return rtisvc.ExecuteDelete(ctx, db, params)
 			},
 		},
 		"codebase_rti_prune": {
-			Definition: toolDefinition{Name: "codebase_rti_prune", Description: "Delete old RTI sessions by keeping only the most recent N (keep_last) or only sessions from the last N hours (keep_hours). The arguments are mutually exclusive; keep_hours must be > 0. Use keep_last=0 to delete all sessions (uses TRUNCATE for instant cleanup). Returns deleted_count, kept_last, kept_hours and cutoff.", InputSchema: objectSchema(map[string]interface{}{"keep_last": intProp("Number of most recent sessions to keep"), "keep_hours": intProp("Or: keep sessions from the last N hours (> 0)")})},
+			Definition: toolDefinition{Name: "codebase_rti_prune", Description: "Delete old RTI sessions by keeping only the most recent N (keep_last) or only sessions from the last N hours (keep_hours). The arguments are mutually exclusive; keep_hours must be > 0. Use keep_last=0 to delete all sessions (uses TRUNCATE for instant cleanup). Returns deleted_count, kept_last, kept_hours and cutoff. Sessions marked as deleting (interrupted deletion) are always included in prune targets regardless of the keep window and do not occupy keep_last slots.", InputSchema: objectSchema(map[string]interface{}{"keep_last": intProp("Number of most recent sessions to keep"), "keep_hours": intProp("Or: keep sessions from the last N hours (> 0)")})},
 			Handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
 				var params rtisvc.PruneParams
 				if _, ok := args["keep_last"]; ok {
@@ -1060,6 +1070,14 @@ func buildToolRegistry(db *store.DB) map[string]registeredTool {
 					}
 					params.KeepHours = &value
 				}
+				// Фаза планирования: число целей prune (включая помеченные), вне
+				// write-бюджета.
+				n, err := rtisvc.PruneTargetCount(ctx, db, params)
+				if err != nil {
+					return nil, err
+				}
+				ctx, cancel := withSessionWriteBudget(ctx, rtiSessionWriteTimeout(config.Get(), n))
+				defer cancel()
 				return rtisvc.ExecutePrune(ctx, db, params)
 			},
 		},
@@ -1159,7 +1177,7 @@ func buildToolRegistry(db *store.DB) map[string]registeredTool {
 			},
 		},
 		"codebase_trc_list": {
-			Definition: toolDefinition{Name: "codebase_trc_list", Description: "List saved trc parsing sessions from the database, ordered by most recent first. Returns session ID, session name, file path, total events, file size, and parse timestamp.", InputSchema: objectSchema(map[string]interface{}{"limit": intProp("Max sessions to return (default 20)")})},
+			Definition: toolDefinition{Name: "codebase_trc_list", Description: "List saved trc parsing sessions from the database, ordered by most recent first. Returns session ID, session name, file path, total events, file size, and parse timestamp. Sessions with an interrupted deletion are shown with deleting=true and deleting_since.", InputSchema: objectSchema(map[string]interface{}{"limit": intProp("Max sessions to return (default 20)")})},
 			Handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
 				limit, err := optionalInt(args, "limit")
 				if err != nil {
@@ -1169,7 +1187,7 @@ func buildToolRegistry(db *store.DB) map[string]registeredTool {
 			},
 		},
 		"codebase_trc_summary": {
-			Definition: toolDefinition{Name: "codebase_trc_summary", Description: "Get summary info for a trc session: total events and session metadata (provider/server/version). Requires either a saved session ID or a file path to parse on the fly.", InputSchema: objectSchema(map[string]interface{}{"session_id": intProp("Saved session ID"), "file_path": stringProp("Or: path to .trc file to parse on the fly")})},
+			Definition: toolDefinition{Name: "codebase_trc_summary", Description: "Get summary info for a trc session: total events and session metadata (provider/server/version). Requires either a saved session ID or a file path to parse on the fly. For a healthy hashed session total_events comes from session metadata; for a session marked as deleting, total_events is omitted and the response includes deleting=true and deleting_since.", InputSchema: objectSchema(map[string]interface{}{"session_id": intProp("Saved session ID"), "file_path": stringProp("Or: path to .trc file to parse on the fly")})},
 			Handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
 				sessionID, err := optionalInt64(args, "session_id")
 				if err != nil {
@@ -1475,7 +1493,7 @@ func buildToolRegistry(db *store.DB) map[string]registeredTool {
 			},
 		},
 		"codebase_trc_delete": {
-			Definition: toolDefinition{Name: "codebase_trc_delete", Description: "Delete saved trc sessions by session_id or by exact session name (mutually exclusive). Respects the session use counter: when use_count > 1 the session is shared — delete only decrements use_count (response: deleted=false, decremented=true, use_count = remaining) and the session stays reusable; the session is permanently deleted only when use_count <= 1. Pass hard=true to delete permanently regardless of use_count (force re-parse: hard delete + parse). Deleting by name processes each matching session independently and returns deleted_count, session_ids (permanently deleted) and decremented_ids. Batch-deletes all associated events first, then removes the sessions.", InputSchema: objectSchema(map[string]interface{}{"session_id": intProp("Session ID to delete"), "name": stringProp("Or: exact session name to delete (all matches)"), "hard": boolProp("Delete permanently regardless of use_count (default: decrement when shared)")})},
+			Definition: toolDefinition{Name: "codebase_trc_delete", Description: "Delete saved trc sessions by session_id or by exact session name (mutually exclusive). Respects the session use counter: when use_count > 1 the session is shared — delete only decrements use_count (response: deleted=false, decremented=true, use_count = remaining) and the session stays reusable; the session is permanently deleted only when use_count <= 1. Pass hard=true to delete permanently regardless of use_count (force re-parse: hard delete + parse). Deleting by name processes each matching session independently and returns deleted_count, session_ids (permanently deleted) and decremented_ids. Batch-deletes all associated events first, then removes the sessions. An interrupted deletion leaves the session marked as deleting (deleting_since set, file_hash released) with deleting=true in list/summary; retry delete or prune to finish it, and a marked session is always permanently deleted regardless of use_count or hard.", InputSchema: objectSchema(map[string]interface{}{"session_id": intProp("Session ID to delete"), "name": stringProp("Or: exact session name to delete (all matches)"), "hard": boolProp("Delete permanently regardless of use_count (default: decrement when shared)")})},
 			Handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
 				sessionID, err := optionalInt64(args, "session_id")
 				if err != nil {
@@ -1489,11 +1507,21 @@ func buildToolRegistry(db *store.DB) map[string]registeredTool {
 				if err != nil {
 					return nil, err
 				}
-				return trcsvc.ExecuteDelete(ctx, db, trcsvc.DeleteParams{SessionID: sessionID, Name: name, Hard: hard})
+				params := trcsvc.DeleteParams{SessionID: sessionID, Name: name, Hard: hard}
+				// Фаза планирования: лёгкий расчёт N по метаданным, вне
+				// write-бюджета. Решение «декремент или удаление» принимается
+				// атомарно при исполнении.
+				n, err := trcsvc.SessionWriteTargetCount(ctx, db, params)
+				if err != nil {
+					return nil, err
+				}
+				ctx, cancel := withSessionWriteBudget(ctx, trcSessionWriteTimeout(config.Get(), n))
+				defer cancel()
+				return trcsvc.ExecuteDelete(ctx, db, params)
 			},
 		},
 		"codebase_trc_prune": {
-			Definition: toolDefinition{Name: "codebase_trc_prune", Description: "Delete old trc sessions by keeping only the most recent N (keep_last) or only sessions from the last N hours (keep_hours). The arguments are mutually exclusive; keep_hours must be > 0. Use keep_last=0 to delete all sessions (uses TRUNCATE for instant cleanup). Returns deleted_count, kept_last, kept_hours and cutoff.", InputSchema: objectSchema(map[string]interface{}{"keep_last": intProp("Number of most recent sessions to keep"), "keep_hours": intProp("Or: keep sessions from the last N hours (> 0)")})},
+			Definition: toolDefinition{Name: "codebase_trc_prune", Description: "Delete old trc sessions by keeping only the most recent N (keep_last) or only sessions from the last N hours (keep_hours). The arguments are mutually exclusive; keep_hours must be > 0. Use keep_last=0 to delete all sessions (uses TRUNCATE for instant cleanup). Returns deleted_count, kept_last, kept_hours and cutoff. Sessions marked as deleting (interrupted deletion) are always included in prune targets regardless of the keep window and do not occupy keep_last slots.", InputSchema: objectSchema(map[string]interface{}{"keep_last": intProp("Number of most recent sessions to keep"), "keep_hours": intProp("Or: keep sessions from the last N hours (> 0)")})},
 			Handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
 				var params trcsvc.PruneParams
 				if _, ok := args["keep_last"]; ok {
@@ -1510,6 +1538,14 @@ func buildToolRegistry(db *store.DB) map[string]registeredTool {
 					}
 					params.KeepHours = &value
 				}
+				// Фаза планирования: число целей prune (включая помеченные), вне
+				// write-бюджета.
+				n, err := trcsvc.PruneTargetCount(ctx, db, params)
+				if err != nil {
+					return nil, err
+				}
+				ctx, cancel := withSessionWriteBudget(ctx, trcSessionWriteTimeout(config.Get(), n))
+				defer cancel()
 				return trcsvc.ExecutePrune(ctx, db, params)
 			},
 		},

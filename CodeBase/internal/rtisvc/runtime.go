@@ -2,6 +2,8 @@ package rtisvc
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -236,7 +238,12 @@ func ExecuteSummary(ctx context.Context, db *store.DB, src SessionSource) (*Summ
 		if err != nil {
 			return nil, err
 		}
-		return &SummaryResult{Summary: *summary, Session: session}, nil
+		return &SummaryResult{
+			Summary:       *summary,
+			Session:       session,
+			Deleting:      session.Deleting,
+			DeletingSince: session.DeletingSince,
+		}, nil
 	}
 	_, _, parseResult, err := resolveSession(ctx, db, src)
 	if err != nil {
@@ -742,6 +749,9 @@ func ExecuteDelete(ctx context.Context, db *store.DB, p DeleteParams) (*DeleteRe
 // декремент при use_count > 1 (deleted=false), иначе окончательное удаление
 // (deleted=true).
 func deleteOrRelease(ctx context.Context, db *store.DB, sessionID int64, hard bool) (bool, error) {
+	// Помеченная как удаляемая сессия (deleting_since) всегда направляется в
+	// окончательное удаление: ReleaseSession не декрементирует помеченные
+	// (guard в store), прерванное удаление продолжается.
 	if !hard {
 		if _, ok, err := rti.ReleaseSession(ctx, db, sessionID); err != nil {
 			return false, err
@@ -801,4 +811,91 @@ func ExecutePrune(ctx context.Context, db *store.DB, p PruneParams) (*PruneResul
 func FileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+// SessionWriteTargetCount оценивает число сессий, которые вызов удаления
+// окончательно удалит, — для расчёта MCP-бюджета parse_timeout_sec × N.
+// Оценка используется только для бюджета: решение «декремент или удаление»
+// принимается атомарно при исполнении (ReleaseSession с guard
+// deleting_since IS NULL / DeleteSession по актуальному состоянию строки),
+// поэтому результат может измениться при гонке — это допустимо.
+func SessionWriteTargetCount(ctx context.Context, db *store.DB, p DeleteParams) (int, error) {
+	if p.SessionID > 0 && p.Name != "" {
+		return 0, fmt.Errorf("session_id and name are mutually exclusive")
+	}
+	if p.SessionID <= 0 && p.Name == "" {
+		return 0, fmt.Errorf("either session_id or name is required")
+	}
+	if db == nil {
+		return 0, fmt.Errorf("database not available")
+	}
+	if p.SessionID > 0 {
+		// Одна цель: либо быстрый декремент, либо окончательное удаление.
+		return 1, nil
+	}
+	ids, err := rti.FindSessionIDsByName(ctx, db, p.Name)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, id := range ids {
+		session, err := rti.GetSession(ctx, db, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			// Гонка «строка исчезла между поиском и чтением»: цель
+			// отсутствует, планирование продолжается (CLI-путь такую
+			// гонку переносит штатно — 0 строк не ошибка).
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if p.Hard || session.Deleting || session.UseCount <= 1 {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// PruneTargetCount возвращает число целей prune для MCP-бюджета:
+// keep_hours — сессии старше cutoff плюс помеченные как удаляемые;
+// keep_last > 0 — сессии вне «последних N непомеченных» плюс помеченные;
+// keep_last = 0 — все сессии (TRUNCATE, мгновенно).
+func PruneTargetCount(ctx context.Context, db *store.DB, p PruneParams) (int, error) {
+	if p.KeepLast != nil && p.KeepHours != nil {
+		return 0, fmt.Errorf("keep_last and keep_hours are mutually exclusive")
+	}
+	if p.KeepHours != nil && *p.KeepHours <= 0 {
+		return 0, fmt.Errorf("keep_hours must be > 0")
+	}
+	if p.KeepLast != nil && *p.KeepLast < 0 {
+		return 0, fmt.Errorf("keep_last must be >= 0")
+	}
+	if db == nil {
+		return 0, fmt.Errorf("database not available")
+	}
+
+	if p.KeepHours != nil {
+		cutoff := time.Now().Add(-time.Duration(*p.KeepHours) * time.Hour)
+		ids, err := rti.FindPruneSessionIDsOlderThan(ctx, db, cutoff)
+		if err != nil {
+			return 0, err
+		}
+		return len(ids), nil
+	}
+	keepLast := 0
+	if p.KeepLast != nil {
+		keepLast = *p.KeepLast
+	}
+	if keepLast == 0 {
+		var count int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM rti_sessions`).Scan(&count); err != nil {
+			return 0, fmt.Errorf("count rti_sessions: %w", err)
+		}
+		return count, nil
+	}
+	ids, err := rti.FindPruneSessionIDs(ctx, db, keepLast)
+	if err != nil {
+		return 0, err
+	}
+	return len(ids), nil
 }

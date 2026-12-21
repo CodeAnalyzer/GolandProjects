@@ -130,8 +130,64 @@ func timeoutForTool(toolName string, cfg *config.Config) time.Duration {
 		timeout = secOrDefault(cfg.TRC.ParseTimeoutSec, 300)
 	case "codebase_rti_parse":
 		timeout = secOrDefault(cfg.RTI.ParseTimeoutSec, 300)
+	case "codebase_trc_delete", "codebase_trc_prune",
+		"codebase_rti_delete", "codebase_rti_prune":
+		// Динамический бюджет parse_timeout_sec × N (N — число окончательно
+		// удаляемых сессий) применяется внутри handler'а после фазы
+		// планирования; статическая обёртка отключена (default-ветка дала бы
+		// query_timeout_sec = 30с и обрывала бы удаление больших сессий).
+		timeout = 0
 	}
 	return time.Duration(timeout) * time.Second
+}
+
+// sessionWriteTimeout вычисляет динамический бюджет write-инструментов
+// удаления/очистки сессий: parse_timeout_sec × max(1, sessions). nil →
+// дефолт 300с, явный 0 → 0 (без ограничения), отрицательное значение уже
+// отклоняется config.Load. sessions = 0 (пустой план, только декременты)
+// трактуется как 1, чтобы не получить «без лимита».
+func sessionWriteTimeout(parseTimeoutSec *int, sessions int) time.Duration {
+	sec := 300
+	if parseTimeoutSec != nil {
+		sec = *parseTimeoutSec
+	}
+	if sec <= 0 {
+		return 0
+	}
+	if sessions < 1 {
+		sessions = 1
+	}
+	return time.Duration(sec) * time.Duration(sessions) * time.Second
+}
+
+// trcSessionWriteTimeout — бюджет write-инструментов профиля trc
+// (секция [trc] конфига).
+func trcSessionWriteTimeout(cfg *config.Config, sessions int) time.Duration {
+	var sec *int
+	if cfg != nil {
+		sec = cfg.TRC.ParseTimeoutSec
+	}
+	return sessionWriteTimeout(sec, sessions)
+}
+
+// rtiSessionWriteTimeout — бюджет write-инструментов профиля rti
+// (секция [rti] конфига).
+func rtiSessionWriteTimeout(cfg *config.Config, sessions int) time.Duration {
+	var sec *int
+	if cfg != nil {
+		sec = cfg.RTI.ParseTimeoutSec
+	}
+	return sessionWriteTimeout(sec, sessions)
+}
+
+// withSessionWriteBudget оборачивает ctx бюджетом write-фазы; бюджет <= 0 —
+// ctx без ограничения (cancel — no-op). Фаза планирования (лёгкий расчёт N
+// по метаданным) выполняется до вызова, вне бюджета.
+func withSessionWriteBudget(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	if budget <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, budget)
 }
 
 // reviewBatchTimeout вычисляет динамический таймаут пакетного review:

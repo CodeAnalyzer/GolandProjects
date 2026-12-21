@@ -176,4 +176,9 @@ type RTISession struct {
 	UnparsedLines     int       `json:"unparsed_lines"`
 	ClientEventsCount int       `json:"client_events_count,omitempty"`
 	UseCount          int       `json:"use_count"`
+	// DeletingSince/Deleting (v16): состояние возобновляемого удаления —
+	// окончательное удаление начато и (возможно) прервано. Для помеченной
+	// сессии счётчики недостоверны (часть дочерних таблиц могла быть удалена).
+	DeletingSince *time.Time `json:"deleting_since,omitempty"`
+	Deleting      bool       `json:"deleting"`
 }

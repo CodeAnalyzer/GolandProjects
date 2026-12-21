@@ -443,7 +443,7 @@ func ListSessions(ctx context.Context, db *store.DB, limit int) ([]TRCSession, e
 		limit = 20
 	}
 	rows, err := db.QueryContext(ctx,
-		`SELECT id, file_path, session_name, file_size, parsed_at, total_events, provider_name, server_name, major_version, minor_version, build_number, use_count
+		`SELECT id, file_path, session_name, file_size, parsed_at, total_events, provider_name, server_name, major_version, minor_version, build_number, use_count, deleting_since
 		 FROM trc_sessions ORDER BY parsed_at DESC LIMIT $1`,
 		limit,
 	)
@@ -456,12 +456,18 @@ func ListSessions(ctx context.Context, db *store.DB, limit int) ([]TRCSession, e
 	for rows.Next() {
 		var s TRCSession
 		var provider, server sql.NullString
+		var deletingSince sql.NullTime
 		if err := rows.Scan(&s.ID, &s.FilePath, &s.SessionName, &s.FileSize, &s.ParsedAt, &s.TotalEvents,
-			&provider, &server, &s.MajorVersion, &s.MinorVersion, &s.BuildNumber, &s.UseCount); err != nil {
+			&provider, &server, &s.MajorVersion, &s.MinorVersion, &s.BuildNumber, &s.UseCount, &deletingSince); err != nil {
 			return nil, err
 		}
 		s.ProviderName = provider.String
 		s.ServerName = server.String
+		if deletingSince.Valid {
+			t := deletingSince.Time
+			s.DeletingSince = &t
+			s.Deleting = true
+		}
 		sessions = append(sessions, s)
 	}
 	return sessions, rows.Err()
@@ -471,17 +477,25 @@ func ListSessions(ctx context.Context, db *store.DB, limit int) ([]TRCSession, e
 func GetSession(ctx context.Context, db *store.DB, sessionID int64) (*TRCSession, error) {
 	var s TRCSession
 	var provider, server sql.NullString
+	var deletingSince sql.NullTime
+	var fileHash sql.NullString
 	err := db.QueryRowContext(ctx,
-		`SELECT id, file_path, session_name, file_size, parsed_at, total_events, provider_name, server_name, major_version, minor_version, build_number, use_count
+		`SELECT id, file_path, session_name, file_size, parsed_at, total_events, provider_name, server_name, major_version, minor_version, build_number, use_count, deleting_since, file_hash
 		 FROM trc_sessions WHERE id = $1`,
 		sessionID,
 	).Scan(&s.ID, &s.FilePath, &s.SessionName, &s.FileSize, &s.ParsedAt, &s.TotalEvents,
-		&provider, &server, &s.MajorVersion, &s.MinorVersion, &s.BuildNumber, &s.UseCount)
+		&provider, &server, &s.MajorVersion, &s.MinorVersion, &s.BuildNumber, &s.UseCount, &deletingSince, &fileHash)
 	if err != nil {
 		return nil, err
 	}
 	s.ProviderName = provider.String
 	s.ServerName = server.String
+	s.FileHash = fileHash.String
+	if deletingSince.Valid {
+		t := deletingSince.Time
+		s.DeletingSince = &t
+		s.Deleting = true
+	}
 	return &s, nil
 }
 
@@ -495,14 +509,14 @@ func GetLatestSessionID(ctx context.Context, db *store.DB) (int64, error) {
 // AcquireSessionByHash атомарно находит сессию для пары (file_hash,
 // parser_version) и инкрементирует её use_count (найти-и-инкрементнуть одним
 // statement). Возвращает ID сессии и актуальный use_count или (0, 0, nil),
-// если такой сессии нет. Сессии с NULL file_hash (legacy, прерванные)
-// не находятся.
+// если такой сессии нет. Сессии с NULL file_hash (legacy, прерванные) и
+// помеченные как удаляемые (deleting_since) не находятся.
 func AcquireSessionByHash(ctx context.Context, db *store.DB, fileHash string, parserVersion int) (int64, int, error) {
 	var sessionID int64
 	var useCount int
 	err := db.QueryRowContext(ctx,
 		`UPDATE trc_sessions SET use_count = use_count + 1
-		 WHERE file_hash = $1 AND parser_version = $2
+		 WHERE file_hash = $1 AND parser_version = $2 AND deleting_since IS NULL
 		 RETURNING id, use_count`,
 		fileHash, parserVersion,
 	).Scan(&sessionID, &useCount)
@@ -533,12 +547,13 @@ func SetSessionHash(ctx context.Context, db *store.DB, sessionID int64, fileHash
 // ReleaseSession декрементирует use_count сессии при use_count > 1
 // (одним атомарным statement). Возвращает оставшееся значение и true, если
 // декремент произошёл. При false сессию нужно удалить окончательно
-// (use_count <= 1) либо она не существует (sql.ErrNoRows от GetSession).
+// (use_count <= 1, либо она не существует, либо помечена как удаляемая —
+// декремент к помеченной не применяется, удаление продолжается).
 func ReleaseSession(ctx context.Context, db *store.DB, sessionID int64) (int, bool, error) {
 	var remaining int
 	err := db.QueryRowContext(ctx,
 		`UPDATE trc_sessions SET use_count = use_count - 1
-		 WHERE id = $1 AND use_count > 1
+		 WHERE id = $1 AND use_count > 1 AND deleting_since IS NULL
 		 RETURNING use_count`,
 		sessionID,
 	).Scan(&remaining)
@@ -588,12 +603,22 @@ func FindSessionIDsByName(ctx context.Context, db *store.DB, name string) ([]int
 // batchDeleteSize — размер батча для построчного удаления событий.
 // Использует trcBatchSize (настраивается через SetBatchSize).
 
-// DeleteSession удаляет сессию по ID. Сначала батчами удаляются trc_events
-// (чтобы избежать длительного удаления миллионов строк в одной транзакции),
-// затем удаляется сама сессия. FK trc_events → trc_sessions снят (схема v15):
-// порядок «события раньше сессии» — ответственность приложения.
+// DeleteSession удаляет сессию по ID. Сначала сессия помечается «удаляется»
+// (deleting_since + освобождение ключа reuse), затем батчами удаляются
+// trc_events (чтобы избежать длительного удаления миллионов строк в одной
+// транзакции), затем удаляется сама сессия. FK trc_events → trc_sessions
+// снят (схема v15): порядок «события раньше сессии» — ответственность
+// приложения. Прерывание оставляет сессию помеченной: повторный вызов
+// идемпотентно продолжает удаление.
 func DeleteSession(ctx context.Context, db *store.DB, sessionID int64) error {
 	return deleteSessionIDs(ctx, db, []int64{sessionID})
+}
+
+// DeleteSessionIDs удаляет набор сессий тем же порядком, что и DeleteSession.
+// Экспорт для сервисного слоя: количество целей считается до удаления
+// (MCP-бюджет parse_timeout_sec × N), исполнение идемпотентно.
+func DeleteSessionIDs(ctx context.Context, db *store.DB, ids []int64) error {
+	return deleteSessionIDs(ctx, db, ids)
 }
 
 // deleteSessionIDs удаляет набор сессий, последовательно очищая события тем же
@@ -607,7 +632,40 @@ func deleteSessionIDs(ctx context.Context, db *store.DB, ids []int64) error {
 	return nil
 }
 
+// markDeleting ставит метку возобновляемого удаления и освобождает ключ reuse:
+// помеченная сессия не переиспользуется по хешу (file_hash/parser_version
+// обнуляются — иначе partial unique index не даст создать новую сессию при
+// повторном parse), но остаётся видимой в list/summary со статусом deleting.
+// COALESCE сохраняет исходный момент при возобновлении; отсутствие строки
+// (гонка с параллельным удалением) не ошибка.
+func markDeleting(ctx context.Context, db *store.DB, sessionID int64) error {
+	_, err := db.ExecContext(ctx,
+		`UPDATE trc_sessions
+		 SET deleting_since = COALESCE(deleting_since, NOW()),
+		     file_hash = NULL, parser_version = NULL
+		 WHERE id = $1`,
+		sessionID,
+	)
+	if err != nil {
+		// Метка не установлена: состояние неопределённо, текст «сессия
+		// помечена» не добавляем; повторный вызов идемпотентен.
+		return fmt.Errorf("mark trc session %d deleting: %w", sessionID, err)
+	}
+	return nil
+}
+
+// deletionInterrupted оборачивает ошибку, случившуюся после установки метки:
+// сессия остаётся помеченной «удаляется», удаление можно продолжить.
+func deletionInterrupted(sessionID int64, err error) error {
+	return fmt.Errorf("trc delete session %d interrupted, session is marked as deleting (retry trc delete or trc prune to finish): %w", sessionID, err)
+}
+
 func deleteSessionData(ctx context.Context, db *store.DB, sessionID int64) error {
+	// v16: пометка до первого батча — прерванное удаление оставляет сессию
+	// в явном возобновляемом состоянии.
+	if err := markDeleting(ctx, db, sessionID); err != nil {
+		return err
+	}
 	// Пакетное удаление событий из trc_events
 	for {
 		res, err := db.ExecContext(ctx,
@@ -617,7 +675,7 @@ func deleteSessionData(ctx context.Context, db *store.DB, sessionID int64) error
 			sessionID, trcBatchSize,
 		)
 		if err != nil {
-			return fmt.Errorf("batch delete trc_events for session %d: %w", sessionID, err)
+			return deletionInterrupted(sessionID, fmt.Errorf("batch delete trc_events for session %d: %w", sessionID, err))
 		}
 		n, _ := res.RowsAffected()
 		if n == 0 {
@@ -625,14 +683,17 @@ func deleteSessionData(ctx context.Context, db *store.DB, sessionID int64) error
 		}
 	}
 	// Удаление сессии (события уже удалены батчами выше; FK нет)
-	_, err := db.ExecContext(ctx, `DELETE FROM trc_sessions WHERE id = $1`, sessionID)
-	return err
+	if _, err := db.ExecContext(ctx, `DELETE FROM trc_sessions WHERE id = $1`, sessionID); err != nil {
+		return deletionInterrupted(sessionID, fmt.Errorf("delete trc_sessions %d: %w", sessionID, err))
+	}
+	return nil
 }
 
 // PruneSessions удаляет старые сессии, оставляя только последние N.
 // При keepLast=0 используется TRUNCATE (мгновенная очистка независимо от
-// объёма данных). При keepLast>0 — пакетное удаление событий с последующим
-// удалением сессий.
+// объёма данных, помеченные удаляются вместе со всеми). При keepLast>0 —
+// пакетное удаление событий с последующим удалением сессий; помеченные
+// как удаляемые добираются независимо от окна (не занимают слоты keep_last).
 func PruneSessions(ctx context.Context, db *store.DB, keepLast int) (int64, error) {
 	if keepLast == 0 {
 		// Подсчитать количество сессий до TRUNCATE
@@ -649,27 +710,8 @@ func PruneSessions(ctx context.Context, db *store.DB, keepLast int) (int64, erro
 		return count, nil
 	}
 
-	// Найти ID сессий на удаление
-	rows, err := db.QueryContext(ctx,
-		`SELECT id FROM trc_sessions WHERE id NOT IN (
-			SELECT id FROM trc_sessions ORDER BY parsed_at DESC LIMIT $1
-		)`,
-		keepLast,
-	)
+	ids, err := FindPruneSessionIDs(ctx, db, keepLast)
 	if err != nil {
-		return 0, fmt.Errorf("select trc_sessions to delete: %w", err)
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return 0, err
 	}
 
@@ -681,26 +723,39 @@ func PruneSessions(ctx context.Context, db *store.DB, keepLast int) (int64, erro
 	return int64(len(ids)), nil
 }
 
-// PruneSessionsOlderThan удаляет сессии с parsed_at < cutoff.
-func PruneSessionsOlderThan(ctx context.Context, db *store.DB, cutoff time.Time) (int64, error) {
+// FindPruneSessionIDs возвращает ID сессий под удаление для prune --keep-last:
+// все сессии вне «последних N непомеченных» плюс все помеченные как удаляемые
+// (deleting_since) независимо от окна — помеченные не занимают слоты keep_last.
+func FindPruneSessionIDs(ctx context.Context, db *store.DB, keepLast int) ([]int64, error) {
 	rows, err := db.QueryContext(ctx,
-		`SELECT id FROM trc_sessions WHERE parsed_at < $1 ORDER BY id`,
-		cutoff,
+		`SELECT id FROM trc_sessions
+		 WHERE id NOT IN (
+			SELECT id FROM trc_sessions WHERE deleting_since IS NULL ORDER BY parsed_at DESC LIMIT $1
+		 ) OR deleting_since IS NOT NULL
+		 ORDER BY id`,
+		keepLast,
 	)
 	if err != nil {
-		return 0, fmt.Errorf("select trc_sessions older than cutoff: %w", err)
+		return nil, fmt.Errorf("select trc_sessions to delete: %w", err)
 	}
+	defer rows.Close()
+
 	var ids []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return 0, err
+			return nil, err
 		}
 		ids = append(ids, id)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	return ids, rows.Err()
+}
+
+// PruneSessionsOlderThan удаляет сессии с parsed_at < cutoff, а также все
+// помеченные как удаляемые (deleting_since) независимо от cutoff.
+func PruneSessionsOlderThan(ctx context.Context, db *store.DB, cutoff time.Time) (int64, error) {
+	ids, err := FindPruneSessionIDsOlderThan(ctx, db, cutoff)
+	if err != nil {
 		return 0, err
 	}
 
@@ -710,6 +765,31 @@ func PruneSessionsOlderThan(ctx context.Context, db *store.DB, cutoff time.Time)
 	// VACUUM ANALYZE после массового удаления (ошибка не критична)
 	_, _ = db.ExecContext(ctx, `VACUUM ANALYZE trc_events, trc_sessions`)
 	return int64(len(ids)), nil
+}
+
+// FindPruneSessionIDsOlderThan возвращает ID сессий под удаление для prune
+// --keep-hours: сессии старше cutoff плюс все помеченные как удаляемые.
+func FindPruneSessionIDsOlderThan(ctx context.Context, db *store.DB, cutoff time.Time) ([]int64, error) {
+	rows, err := db.QueryContext(ctx,
+		`SELECT id FROM trc_sessions
+		 WHERE parsed_at < $1 OR deleting_since IS NOT NULL
+		 ORDER BY id`,
+		cutoff,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("select trc_sessions older than cutoff: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // LoadEvents загружает события сессии из БД, восстанавливая полный набор

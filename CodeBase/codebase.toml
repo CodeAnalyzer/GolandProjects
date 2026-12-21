@@ -71,14 +71,14 @@ sql_fragment_match_cap = 50000  # Потолок кандидатов query sql-
 [rti]
 slow_threshold_ms = 100  # Вызовы длительнее этого значения считаются медленными (мс)
 top_slow_count = 10      # Количество Top-N медленных вызовов в summary
-parse_timeout_sec = 300  # Таймаут MCP codebase_rti_parse (секунды, 0 = без таймаута)
+parse_timeout_sec = 300  # Таймаут MCP codebase_rti_parse; для rti_delete/rti_prune — бюджет parse_timeout_sec × N (N — окончательно удаляемых сессий; 0 = без таймаута)
 
 # Настройки TRC-анализатора
 [trc]
 slow_threshold_ms = 100  # События длительнее этого значения считаются медленными (мс)
 max_enrich_workers = 16  # Лимит конкурентных SQL-запросов при обогащении
 min_procs_for_parallel_enrich = 16  # Порог параллельного обогащения
-parse_timeout_sec = 900  # Таймаут MCP codebase_trc_parse (секунды, 0 = без таймаута)
+parse_timeout_sec = 900  # Таймаут MCP codebase_trc_parse; для trc_delete/trc_prune — бюджет parse_timeout_sec × N (N — окончательно удаляемых сессий; 0 = без таймаута)
 
 # Настройки полнотекстового слоя OpenSpec (LSA)
 [spec]

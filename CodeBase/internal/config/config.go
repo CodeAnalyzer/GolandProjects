@@ -78,7 +78,7 @@ func (c *QueryConfig) SQLFragmentMatchCapOrDefault() int {
 type RTIConfig struct {
 	SlowThresholdMs int  `toml:"slow_threshold_ms"`
 	TopSlowCount    int  `toml:"top_slow_count"`
-	ParseTimeoutSec *int `toml:"parse_timeout_sec"` // таймаут MCP codebase_rti_parse; nil = 300, явный 0 = без таймаута
+	ParseTimeoutSec *int `toml:"parse_timeout_sec"` // таймаут MCP codebase_rti_parse; он же — база write-бюджета rti_delete/rti_prune (parse_timeout_sec × N); nil = 300, явный 0 = без таймаута
 }
 
 // TRCConfig настройки TRC-анализатора
@@ -86,7 +86,7 @@ type TRCConfig struct {
 	SlowThresholdMs           int  `toml:"slow_threshold_ms"`
 	MaxEnrichWorkers          int  `toml:"max_enrich_workers"`
 	MinProcsForParallelEnrich int  `toml:"min_procs_for_parallel_enrich"`
-	ParseTimeoutSec           *int `toml:"parse_timeout_sec"` // таймаут MCP codebase_trc_parse; nil = 300, явный 0 = без таймаута
+	ParseTimeoutSec           *int `toml:"parse_timeout_sec"` // таймаут MCP codebase_trc_parse; он же — база write-бюджета trc_delete/trc_prune (parse_timeout_sec × N); nil = 300, явный 0 = без таймаута
 }
 
 type LoggingConfig struct {

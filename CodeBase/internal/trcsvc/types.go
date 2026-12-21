@@ -46,9 +46,19 @@ type ParseResult struct {
 
 // SummaryResult — статистика по сессии.
 type SummaryResult struct {
-	TotalEvents int              `json:"total_events"`
+	// TotalEvents — число событий. Для сессии с непустым file_hash —
+	// значение из строки сессии (без пересчёта count(*)); для сессии без
+	// хеша (legacy/обрывок) — фактический подсчёт. nil — число недостоверно
+	// и не выдаётся (сессия помечена как удаляемая, удаление могло быть
+	// прервано на середине).
+	TotalEvents *int             `json:"total_events,omitempty"`
 	Header      *trc.TraceHeader `json:"header"`
 	Session     *trc.TRCSession  `json:"session,omitempty"`
+	// Deleting/DeletingSince — статус возобновляемого удаления сессии
+	// (deleting_since в строке сессии). Для помеченной сессии total_events
+	// недостоверен и не выдаётся как фактический.
+	Deleting      bool       `json:"deleting"`
+	DeletingSince *time.Time `json:"deleting_since,omitempty"`
 }
 
 // TRCEventView — компактное представление события в ответе (format=short):

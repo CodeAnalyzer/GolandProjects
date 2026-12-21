@@ -119,6 +119,15 @@ type TRCSession struct {
 	MinorVersion int       `json:"minor_version,omitempty"`
 	BuildNumber  int       `json:"build_number,omitempty"`
 	UseCount     int       `json:"use_count"`
+	// DeletingSince/Deleting (v16): состояние возобновляемого удаления —
+	// окончательное удаление начато и (возможно) прервано. Для помеченной
+	// сессии total_events недостоверен (часть событий могла быть удалена).
+	DeletingSince *time.Time `json:"deleting_since,omitempty"`
+	Deleting      bool       `json:"deleting"`
+	// FileHash — SHA-256 содержимого успешного разбора. Не выдаётся в JSON:
+	// используется сервисным слоем (доверие total_events в summary только
+	// для сессий с хешем).
+	FileHash string `json:"-"`
 }
 
 // ToTime конвертирует SystemTime в time.UTC. Часовой пояс исходного значения

@@ -173,6 +173,13 @@ func runRTISummary(cmd *cobra.Command, args []string) error {
 		return printJSON(result)
 	}
 	printSummaryDirect(&result.Summary)
+	if result.Deleting {
+		since := ""
+		if result.DeletingSince != nil {
+			since = result.DeletingSince.Format("2006-01-02 15:04:05")
+		}
+		fmt.Printf("Warning: session is being deleted since %s — counters above are NOT reliable (deletion interrupted; retry rti delete/rti prune to finish)\n", since)
+	}
 	return nil
 }
 
@@ -501,6 +508,13 @@ func runRTIList(cmd *cobra.Command, args []string) error {
 		fmt.Printf("  %d  %s  name=%s  calls=%d  errors=%d  size=%d  parsed=%s  use_count=%d\n",
 			s.ID, s.FilePath, s.SessionName, s.TotalCalls, s.ErrorsCount, s.FileSize,
 			s.ParsedAt.Format("2006-01-02 15:04:05"), s.UseCount)
+		if s.Deleting {
+			since := ""
+			if s.DeletingSince != nil {
+				since = s.DeletingSince.Format("2006-01-02 15:04:05")
+			}
+			fmt.Printf("    deleting=true since %s (deletion interrupted; retry rti delete/rti prune to finish)\n", since)
+		}
 	}
 	return nil
 }

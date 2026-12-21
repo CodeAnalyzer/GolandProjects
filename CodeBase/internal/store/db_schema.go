@@ -11,7 +11,7 @@ import (
 // КОНТРАКТ: любое изменение DDL-списка InitSchemaCtx (колонки, индексы,
 // ограничения, миграции) требует bump этой версии — иначе fast-path
 // пропустит проход и новое DDL молча не применится на существующих БД.
-const CurrentSchemaVersion = "codebase_schema_v15"
+const CurrentSchemaVersion = "codebase_schema_v16"
 
 const schemaInitLockKey = "codebase/schema-init"
 
@@ -651,7 +651,9 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 			errors_count INTEGER NOT NULL DEFAULT 0,
 			max_nest_level INTEGER NOT NULL DEFAULT 0,
 			unparsed_lines INTEGER NOT NULL DEFAULT 0,
-			client_events_count INTEGER NOT NULL DEFAULT 0
+			client_events_count INTEGER NOT NULL DEFAULT 0,
+			-- v16: состояние возобновляемого удаления (NULL — не удаляется)
+			deleting_since TIMESTAMPTZ NULL
 		)`,
 		`CREATE UNLOGGED TABLE IF NOT EXISTS rti_calls (
 			id BIGSERIAL PRIMARY KEY,
@@ -723,7 +725,9 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 			major_version INTEGER NOT NULL DEFAULT 0,
 			minor_version INTEGER NOT NULL DEFAULT 0,
 			build_number INTEGER NOT NULL DEFAULT 0,
-			source_format TEXT NOT NULL DEFAULT 'trc_binary'
+			source_format TEXT NOT NULL DEFAULT 'trc_binary',
+			-- v16: состояние возобновляемого удаления (NULL — не удаляется)
+			deleting_since TIMESTAMPTZ NULL
 		)`,
 		`ALTER TABLE trc_sessions ADD COLUMN IF NOT EXISTS source_format TEXT NOT NULL DEFAULT 'trc_binary'`,
 		// Reuse сессий при повторном парсинге того же файла:
@@ -749,6 +753,11 @@ func (db *DB) InitSchemaCtx(ctx context.Context) error {
 		`ALTER TABLE trc_sessions ADD COLUMN IF NOT EXISTS session_name TEXT NOT NULL DEFAULT ''`,
 		`UPDATE rti_sessions SET session_name = substring(file_path from '[^/\\]+$') WHERE session_name = ''`,
 		`UPDATE trc_sessions SET session_name = substring(file_path from '[^/\\]+$') WHERE session_name = ''`,
+		// v16: состояние «удаляется» для возобновляемого batch-удаления.
+		// Проставляется (с обнулением file_hash/parser_version) до первого
+		// батча окончательного удаления; снимается удалением строки сессии.
+		`ALTER TABLE rti_sessions ADD COLUMN IF NOT EXISTS deleting_since TIMESTAMPTZ NULL`,
+		`ALTER TABLE trc_sessions ADD COLUMN IF NOT EXISTS deleting_since TIMESTAMPTZ NULL`,
 		// Снимки декодированных колонок — TEXT с JSON-текстом (v15): их читает
 		// только Go (unmarshalColumns), серверная jsonb-конвертация при вставке
 		// (24–31 мкс/строку) — чистая потеря. FK на trc_sessions снят.

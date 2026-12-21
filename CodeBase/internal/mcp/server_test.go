@@ -846,6 +846,106 @@ func TestTimeoutForTool_ZeroDisablesTimeout(t *testing.T) {
 	}
 }
 
+// TestTimeoutForTool_SessionWriteTools — pin-тест (задача 5.1): статическая
+// обёртка timeoutForTool для delete/prune отключена (динамический бюджет
+// parse_timeout_sec × N применяется в handler'е); parse и summary не затронуты.
+func TestTimeoutForTool_SessionWriteTools(t *testing.T) {
+	cfg := &config.Config{
+		MCP: config.MCPConfig{QueryTimeoutSec: intSec(30)},
+		TRC: config.TRCConfig{ParseTimeoutSec: intSec(900)},
+		RTI: config.RTIConfig{ParseTimeoutSec: intSec(450)},
+	}
+	for _, name := range []string{
+		"codebase_trc_delete", "codebase_trc_prune",
+		"codebase_rti_delete", "codebase_rti_prune",
+	} {
+		if got := timeoutForTool(name, cfg); got != 0 {
+			t.Fatalf("%s: timeoutForTool = %v, want 0 (динамический бюджет в handler'е)", name, got)
+		}
+	}
+	if got := timeoutForTool("codebase_trc_parse", cfg); got != 900*time.Second {
+		t.Fatalf("codebase_trc_parse: got %v, want 900s", got)
+	}
+	if got := timeoutForTool("codebase_trc_summary", cfg); got != 30*time.Second {
+		t.Fatalf("codebase_trc_summary: got %v, want 30s (query-таймаут)", got)
+	}
+}
+
+// TestSessionWriteTimeout_Formula — задача 5.2: nil → дефолт 300, явный 0 →
+// без ограничения, N=0 трактуется как 1 (не «без лимита»).
+func TestSessionWriteTimeout_Formula(t *testing.T) {
+	cases := []struct {
+		name     string
+		sec      *int
+		sessions int
+		want     time.Duration
+	}{
+		{"nil default", nil, 1, 300 * time.Second},
+		{"nil N=3", nil, 3, 900 * time.Second},
+		{"явный 0 без ограничения", intSec(0), 100, 0},
+		{"явный 900 x 1", intSec(900), 1, 900 * time.Second},
+		{"явный 450 x 3", intSec(450), 3, 1350 * time.Second},
+		{"N=0 трактуется как 1", intSec(10), 0, 10 * time.Second},
+		{"N=1", intSec(10), 1, 10 * time.Second},
+		{"N=3", intSec(10), 3, 30 * time.Second},
+	}
+	for _, c := range cases {
+		if got := sessionWriteTimeout(c.sec, c.sessions); got != c.want {
+			t.Fatalf("%s: sessionWriteTimeout = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestSessionWriteTimeout_ConfigSections — бюджет trc берётся из [trc],
+// rti — из [rti] (значения 900/450 не перепутаны); nil-конфиг — дефолт 300.
+func TestSessionWriteTimeout_ConfigSections(t *testing.T) {
+	cfg := &config.Config{
+		TRC: config.TRCConfig{ParseTimeoutSec: intSec(900)},
+		RTI: config.RTIConfig{ParseTimeoutSec: intSec(450)},
+	}
+	if got := trcSessionWriteTimeout(cfg, 2); got != 1800*time.Second {
+		t.Fatalf("trc budget = %v, want 1800s (900 × 2)", got)
+	}
+	if got := rtiSessionWriteTimeout(cfg, 2); got != 900*time.Second {
+		t.Fatalf("rti budget = %v, want 900s (450 × 2)", got)
+	}
+	if got := trcSessionWriteTimeout(nil, 1); got != 300*time.Second {
+		t.Fatalf("trc budget nil cfg = %v, want 300s", got)
+	}
+	if got := rtiSessionWriteTimeout(nil, 1); got != 300*time.Second {
+		t.Fatalf("rti budget nil cfg = %v, want 300s", got)
+	}
+}
+
+// TestWithSessionWriteBudget_ZeroDisables — бюджет 0 не создаёт
+// context.WithTimeout: ctx неизменен, deadline отсутствует.
+func TestWithSessionWriteBudget_ZeroDisables(t *testing.T) {
+	orig := context.Background()
+	ctx, cancel := withSessionWriteBudget(orig, 0)
+	defer cancel()
+	if ctx != orig {
+		t.Fatal("бюджет 0 должен возвращать исходный ctx без WithTimeout")
+	}
+	if _, ok := ctx.Deadline(); ok {
+		t.Fatal("бюджет 0 не должен устанавливать deadline")
+	}
+}
+
+// TestWithSessionWriteBudget_AppliesDeadline — положительный бюджет
+// устанавливает deadline.
+func TestWithSessionWriteBudget_AppliesDeadline(t *testing.T) {
+	ctx, cancel := withSessionWriteBudget(context.Background(), 7*time.Second)
+	defer cancel()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("бюджет > 0 должен устанавливать deadline")
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 || remaining > 7*time.Second {
+		t.Fatalf("deadline = %v (remaining %v), want ~7s", deadline, remaining)
+	}
+}
+
 // intSec возвращает указатель на n — литералы тестов для *int полей конфигурации.
 func intSec(n int) *int {
 	return &n

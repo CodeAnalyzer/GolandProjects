@@ -115,8 +115,8 @@ func TestExecuteSummary_FileMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecuteSummary error: %v", err)
 	}
-	if result.TotalEvents <= 0 {
-		t.Errorf("TotalEvents = %d, want > 0", result.TotalEvents)
+	if result.TotalEvents == nil || *result.TotalEvents <= 0 {
+		t.Errorf("TotalEvents = %v, want > 0", result.TotalEvents)
 	}
 	if result.Header == nil {
 		t.Error("expected non-nil Header")

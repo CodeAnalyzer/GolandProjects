@@ -51,6 +51,12 @@ type ParseResult struct {
 type SummaryResult struct {
 	Summary rti.RTISummary  `json:"summary"`
 	Session *rti.RTISession `json:"session,omitempty"`
+	// Deleting/DeletingSince — статус возобновляемого удаления сессии
+	// (deleting_since в строке сессии). Для помеченной сессии агрегаты
+	// LoadSummary могут быть частичными (удаление прервано в середине
+	// дочерних таблиц) и не подаются как достоверные.
+	Deleting      bool       `json:"deleting"`
+	DeletingSince *time.Time `json:"deleting_since,omitempty"`
 }
 
 // TreeResult — дерево вызовов.

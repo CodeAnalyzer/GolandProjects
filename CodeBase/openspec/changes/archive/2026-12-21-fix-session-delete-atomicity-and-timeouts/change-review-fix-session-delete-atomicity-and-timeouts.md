@@ -1,0 +1,78 @@
+# Ревью change `fix-session-delete-atomicity-and-timeouts`
+
+Дата: 21.12.2026
+Объём: артефакты change (`proposal.md`, `design.md`, `tasks.md`, 5 дельт) + сверка с кодом (`internal/mcp/server.go`, `registry.go`; `internal/trc/store.go`, `model.go`; `internal/rti/store.go`, `model.go`; `internal/trcsvc/runtime.go`, `types.go`; `internal/rtisvc/runtime.go`, `types.go`; `internal/store/db_schema.go`, `db_schema_version.go`; `internal/config/config.go`; `cmd/trc.go`, `cmd/rti.go`; `Bug-reports/BUG-trc-delete-partial-session-mcp-timeout-20261220.md`). Код change не реализовывался.
+
+## Итог
+
+Артефакты структурно валидны (`openspec validate fix-session-delete-atomicity-and-timeouts --strict` — valid), MODIFIED-требования воспроизводят полный текст основных спек и сохраняют прежние сценарии. Ключевые утверждения Context подтверждены кодом: default-ветка `timeoutForTool` даёт 30с (`internal/mcp/server.go:119-135`), паттерн динамического таймаута в handler'е есть у `review_sql_batch` (`internal/mcp/registry.go:451-452`), `deleteSessionData` — autocommit-батчи с удалением строки сессии в конце (`internal/trc/store.go:610-630`, `internal/rti/store.go:788-857`), `ExecuteSummary` глотает ошибку `LoadEventCount` (`internal/trcsvc/runtime.go:211`), RTI `LoadSummary` ошибки пробрасывает (`internal/rtisvc/runtime.go:229-246`), `CurrentSchemaVersion = codebase_schema_v15` (`internal/store/db_schema.go:14`).
+
+**Вердикт: требует доработки артефактов до реализации.** Есть противоречие требования и плана по повторному `delete` помеченной сессии при `use_count > 1` (B1), неверная семантика `prune --keep-last` при наличии помеченных сессий (B2), не отражённые в задачах правки CLI-слоя и неполное покрытие правок RTI-спекой.
+
+## Блокирующее
+
+### B1. Повторный `delete` помеченной сессии с `use_count > 1` без `--hard` декрементирует вместо завершения удаления
+
+Дельта `trc-storage` (и `rti-storage`), сценарий «Повторное удаление завершает прерванное»: `WHEN повторно выполняется codebase trc delete --session 42 (или --hard) THEN ... строка сессии удаляется, deleted = true`. При этом текущий `ExecuteDelete` сначала вызывает `ReleaseSession` (`internal/trcsvc/runtime.go:665-695`, `deleteOrRelease` `:744-753`; RTI — `internal/rtisvc/runtime.go:665-695,744-753`), а `ReleaseSession` декрементирует при `use_count > 1` без учёта `deleting_since` (`internal/trc/store.go:537-552`, `internal/rti/store.go:146-161`). Прерванный `--hard` мог оставить помеченной именно общую сессию (`use_count > 1`): тогда повторный `delete --session 42` без `--hard` по дизайну (`design.md:50`, задача 4.3 «с учётом hard/use_count») и по коду будет декрементом `deleted=false, decremented=true`, а спека обещает `deleted=true`. Требование «Удаление сессии» тоже противоречиво: абзац про счётчик (`use_count > 1` → декремент) не исключает помеченные сессии.
+
+**Рекомендация:** зафиксировать в требовании и design: помеченная сессия (`deleting_since IS NOT NULL`) при `delete` всегда продолжает окончательное удаление независимо от `use_count` и `--hard`; в `ReleaseSession` добавить `AND deleting_since IS NULL`; в `ExecuteDelete`/`deleteOrRelease` помеченные направлять в `DeleteSession`. Заодно зафиксировать, что «план» из задачи 4.3 нужен только для бюджета N, а решение «декремент/удаление» принимается атомарно при исполнении (иначе TOCTOU: `use_count` мог измениться между планированием и удалением); для помеченной сессии N = 1. Добавить сценарий «повторный delete помеченной общей сессии без --hard завершает удаление».
+
+### B2. `prune --keep-last N` при помеченной сессии: «оставить последние N» превращается в «оставить меньше N»
+
+Сценарий «Prune добирает помеченную сессию» (обе дельты) и задача 2.6: свежая помеченная 42 + старая обычная 10, `--keep-last 1` → удалены обе, `deleted_count = 2`. Это следует из SQL `WHERE id NOT IN (SELECT id ... ORDER BY parsed_at DESC LIMIT $1) OR deleting_since IS NOT NULL`: помеченная сессия занимает слот в подзапросе «последних N», поэтому при `keep_last 1` не остаётся ни одной сессии, при `keep_last 2` и трёх сессиях остаётся одна. Формулировка требования «с оставлением последних N» нарушена, причём молча.
+
+**Рекомендация:** подзапрос «оставляемых» сессий фильтровать `WHERE deleting_since IS NULL ORDER BY parsed_at DESC LIMIT $1`, внешний предикат — `WHERE id NOT IN (...) OR deleting_since IS NOT NULL` (дублей нет: помеченные в подзапрос не попадают). Тогда в приведённом сценарии удаляется только 42, остаётся 10 (`deleted_count = 1`) — привести сценарии в обеих дельтах и задачи 2.6/3.3 к этому поведению, задачу 2.6 на случай `keep_last 2` дополнить.
+
+## Существенные
+
+### S1. `summary` по сессии-обрывку парсинга начнёт отдавать недостоверный `total_events`
+
+`SaveSession`/`ParseFileToDB` вставляют строку сессии с `total_events = len(result.Events)` (полный план) до вставки событий (`internal/trc/store.go:65-83`). При обрыве парсинга в БД остаётся строка с `total_events` больше фактического числа событий и `file_hash = NULL`, но без `deleting_since`. После изменения `ExecuteSummary` для любой «здоровой» (без метки) сессии будет возвращать `session.TotalEvents` без `count(*)` (задача 4.1), т.е. для такого обрывка станет отдаваться завышенное число (сейчас `count(*)` давал фактическое). В Risks (`design.md:74`) упомянута только «ручная порча БД».
+
+**Рекомендация:** либо явно зафиксировать это ограничение в Risks/спеке (и не называть метаданные достоверными для сессий без хеша/прерванного разбора), либо отбрасывать/помечать обрывки при парсинге. Минимально — честная строка в Risks и уточнение в требовании «Сводка сессии…»: доверие метаданным распространяется на полностью загруженные сессии.
+
+### S2. Задачи не покрывают правки CLI-слоя и ломают компиляцию `cmd/trc.go`
+
+- Задача 4.1 меняет `trcsvc.SummaryResult.TotalEvents` на `*int` (`internal/trcsvc/types.go:47-52`), но `cmd/trc.go:209` печатает его через `%d` (`fmt.Printf("Total events: %d\n", result.TotalEvents)`), а unit-тесты `internal/trcsvc/runtime_test.go:96,118` сравнивают как `int`. Без правки `cmd/trc.go` (вывод для `*int == nil` — строка о статусе удаления) сборка не пройдёт; файл в Impact/задачах не упомянут.
+- Спека «Список сессий» требует отображать `deleting = true` и `deleting_since` (CLI или MCP), но текстовый вывод `trc list` (`cmd/trc.go:665-670`) и `rti list` (`cmd/rti.go:481+`) в задачах 2.1/3.1/5.4 не упомянуты — поля появятся только в JSON.
+
+**Рекомендация:** добавить в Impact и задачи 4.1/2.1/3.1 правки `cmd/trc.go`, `cmd/rti.go` (summary для помеченной сессии, статус в list) и обновление существующих тестов на новый тип.
+
+### S3. Статус удаления в RTI `summary` обещан, но не закреплён в спеке
+
+`proposal.md:14` и `design.md:59` и задача 4.4 требуют для RTI `summary` поля `deleting`/`deleting_since` (агрегаты `LoadSummary` для помеченной сессии — частичные, статус их сопровождает), но дельта `rti-storage` такого требования/сценария не содержит (есть только «Список сессий»). При архивации поведение `rti summary` останется неспецифицированным.
+
+**Рекомендация:** добавить в дельту `rti-storage` ADDED-требование (или расширить существующее) «Сводка RTI-сессии»: для помеченной сессии `deleting = true`, `deleting_since`, агрегаты `LoadSummary` не выдаются как достоверные; сценарий на помеченную сессию.
+
+## Мелкие и ниты
+
+- **N1. Migration Plan/откат содержит открытую проверку.** `design.md:82`: «…не требуется, если прежняя версия допускает лишние колонки — проверить на этапе реализации». Факт: `applyMigrationTx` только добавляет маркер `codebase_schema_v16`, не удаляя `v15` (`internal/store/db_schema.go:1530,1540-1557`); `CheckSchemaVersion` проверяет `EXISTS(version = CurrentSchemaVersion)` (`internal/store/db_schema_version.go:15-28`). Значит, старый бинарь v15 на схеме v16 пройдёт проверку версии, а лишняя nullable-колонка безопасна — можно зафиксировать без «проверить на этапе реализации».
+- **N2. Фаза планирования вне таймаут-бюджета.** `timeoutForTool` вернёт `0` для delete/prune, а `context.WithTimeout` по дизайну оборачивает только фазу исполнения после выбора целей (`design.md:36-38`). Запросы выбора (`GetSession`, `FindSessionIDsByName`, `SelectPruneSessionIDs`) не ограничены ни `query`, ни `parse` таймаутом; на практике они быстрые, но стоит либо применять бюджет и к планированию (или отдельный короткий), либо явно оговорить это в design. Там же уточнить, что ошибка самой помечающей `UPDATE` возвращается как есть (без текста «сессия помечена»), в отличие от ошибок после установки метки.
+- **N3. Формулировка сценария TRC `summary`.** Спека: «значение 1325655 не возвращается как фактическое число событий», при этом `design.md:57` оставляет `session.total_events = 1325655` в блоке метаданных с признаком удаления. Уточнить сценарий («верхнеуровневое `total_events` отсутствует; `session.total_events` сохраняется как справочное и сопровождается `deleting`»).
+- **N4. Ссылка на первоисточник.** В `proposal.md`/`design.md` не указан `Bug-reports/BUG-trc-delete-partial-session-mcp-timeout-20261220.md`; при этом в баг-репорте вариант A включал и `dsinfo_parse`, а change сознательно оставляет его под `query_timeout_sec` (Non-Goal). Стоит одной строкой связать артефакты с баг-репортом и зафиксировать причину исключения `dsinfo_parse`.
+
+## Что проверено и замечаний не вызвало
+
+- `openspec validate fix-session-delete-atomicity-and-timeouts --strict` — valid; все `## MODIFIED Requirements` совпадают по именам с основными спеками, воспроизводят полный текст требований и прежние сценарии, `SHALL`/`MUST` на месте.
+- Таймаутная часть точно ложится на код: `timeoutForTool` (`internal/mcp/server.go:119-135`), обёртка `context.WithTimeout` в `registerSDKCoreTools` (`:100-105`), прецедент `reviewBatchTimeout` (`:140-152`, `registry.go:451-452`); `parse_timeout_sec` — `*int`, `Load` отклоняет отрицательные (`internal/config/config.go:388-404,428-438`), отсутствие параметра даёт `nil` (`Load` стартует с `&Config{}`, `:323`), дефолт 300 применяется потребителем; `dsinfo_parse` в `timeoutForTool` не выделен — остаётся под query-таймаутом, как заявлено.
+- Схема/миграция: `CurrentSchemaVersion` v15 (`db_schema.go:14`), `trc_sessions`/`rti_sessions` в DDL (`:644,714`), аддитивные `ALTER … ADD COLUMN IF NOT EXISTS` в общем списке (`:735-749`); fast-path по маркеру (`:1371-1377`) и запись маркера (`:1530`) дадут применение v16 на существующих БД; `deleting_since` nullable без default безопасен; partial unique index `(file_hash, parser_version) WHERE file_hash IS NOT NULL` (`:739-740`) корректно освобождается обнулением хеша/версии.
+- Обнуление `file_hash`/`parser_version` + guard `deleting_since IS NULL` в `AcquireSessionByHash` (`trc/store.go:500-516`, `rti/store.go:109-125`) и conflict-ветке закрывают reuse и конфликт параллельных парсингов; обрывок без хеша по-прежнему не мешает (модель соответствует текущим спекам).
+- RTI-порядок удаления соответствует заявленному «до первой дочерней таблицы»: `rti_client_events → rti_calls (CASCADE params/checkpoints) → rti_blog_blocks → rti_blog_tables → rti_sessions` (`rti/store.go:788-857`), FK `server_call_id` не нарушается.
+- `ExecuteEvents` уже пробрасывает ошибки подсчёта (`trcsvc/runtime.go:380-390`); задача 4.2 сводится к удалению игнорирования в `ExecuteSummary` и тесту — это корректно.
+- Unit/integration-механика задач проверяема на существующих точках расширения: `SetBatchSize` (`trc/store.go:117-121`, `rti/store.go:764-768`), `analyzeEventsTable`/`analyzeSessionTables` (seam'ы), существующие интеграционные тесты `internal/trc`, `internal/rti`, `internal/trcsvc`, `internal/rtisvc`, `internal/store` (в т.ч. `delete_invariant_integration_test.go`, `schema_version_integration_test.go`).
+
+## Отработка замечаний (21.12.2026)
+
+Все замечания приняты; отклонённых нет.
+
+| Пункт | Статус | Как исправлено |
+|---|---|---|
+| **B1** | Принято | В дельтах `trc-storage` и `rti-storage` («Удаление сессии») закреплено: сессия с непустым `deleting_since` при `delete` (с `--hard` и без) всегда завершает окончательное удаление независимо от `use_count`, без декремента; добавлены сценарии «Повторное удаление помеченной общей сессии без --hard завершает удаление». `design.md` (Решение 2): `ReleaseSession` получает `AND deleting_since IS NULL`, `ExecuteDelete`/`deleteOrRelease` помеченные направляют в `DeleteSession`; план используется только для бюджета N, решение «декремент/удаление» принимается атомарно при исполнении (снят TOCTOU), для помеченной N=1. `tasks.md`: 2.4, 3.3, 4.3. `proposal.md`: What Changes/Impact. |
+| **B2** | Принято | В дельтах `trc-storage` и `rti-storage` («Очистка старых сессий») закреплено: при `--keep-last N` подзапрос оставляемых сессий учитывает только `deleting_since IS NULL`, помеченные не занимают слоты и удаляются дополнительно. Сценарии заменены: «помеченная 42 (свежая) + обычная 10, `--keep-last 1` → удалена только 42, 10 осталась, `deleted_count = 1`», добавлен «`--keep-last 2` с тремя сессиями». `design.md` (Решение 2) — точные SQL-условия для `keep_last`/`keep_hours`; `tasks.md` 2.6, 3.3. |
+| **S1** | Принято | Выбран вариант сильнее минимального: в требовании «Сводка сессии и достоверность total_events» (`trc-storage`) доверие метаданным ограничено сессиями с непустым `file_hash` (успешно завершённый разбор); для сессий без хеша (legacy/обрывок прерванного разбора) `total_events` считается фактически с пробросом ошибок; добавлен сценарий «Сводка сессии без хеша (обрывок или legacy)». `design.md` (Решение 3, Risks) и `tasks.md` 4.1 обновлены. |
+| **S2** | Принято | В `proposal.md` (Impact) и `tasks.md` добавлены `cmd/trc.go`, `cmd/rti.go`, `internal/trcsvc/types.go`, тесты `internal/trcsvc/runtime_test.go`: 4.1 — вывод `summary` при `TotalEvents == nil` (строка о статусе удаления) и обновление тестов на `*int`; 2.1/3.1 — статус удаления в текстовом выводе `trc list`/`rti list`; 4.4 — предупреждение в `rti summary` для помеченной сессии. |
+| **S3** | Принято | В дельту `rti-storage` добавлено ADDED-требование «Сводка RTI-сессии»: для помеченной сессии `deleting = true`, `deleting_since`, агрегаты `LoadSummary` не подаются как достоверные; ошибки — ошибкой; два сценария (здоровая/помеченная). Отражено в `proposal.md`, `design.md` (Решение 3, Risks), `tasks.md` 4.4. |
+| **N1** | Принято | `design.md` (Risks, Migration Plan): зафиксировано, что `applyMigrationTx` сохраняет маркер `v15`, `CheckSchemaVersion` проверяет `EXISTS`, поэтому старый бинарь v15 на схеме v16 проходит проверку, лишняя nullable-колонка безопасна; откат — просто вернуть предыдущую сборку. Открытая проверка убрана. |
+| **N2** | Принято | `design.md` (Решение 1, Risks): фаза планирования (резолв целей) выполняется вне write-бюджета и не ограничена `query_timeout_sec` — это лёгкие запросы по метаданным/id; при необходимости отдельный таймаут на план вне scope. `design.md` (Решение 2): ошибка самой помечающей `UPDATE` возвращается как есть (без текста «сессия помечена»); текст о пометке — только для ошибок после успешной установки метки. Уточнено в `tasks.md` 2.2, 2.3, 3.2, 5.3. |
+| **N3** | Принято | Сценарий «Сводка помеченной сессии не выдаёт устаревшее число» уточнён: верхнеуровневое `total_events` отсутствует или `null`; `session.total_events` сохраняется как справочное значение с `deleting = true`. |
+| **N4** | Принято | В `proposal.md` (Why) и `design.md` (Context) добавлена ссылка на `Bug-reports/BUG-trc-delete-partial-session-mcp-timeout-20261220.md` и `Modifications/mcp-session-write-tools-timeout-b74d09.md`; в `proposal.md` и `design.md` (Non-Goals) зафиксирована причина исключения `dsinfo_parse` (8 вызовов: медиана 61 мс, максимум 4.3 с — запас к 30 с семикратный). |

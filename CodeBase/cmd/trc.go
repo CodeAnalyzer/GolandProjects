@@ -206,7 +206,16 @@ func runTRCSummary(cmd *cobra.Command, args []string) error {
 	} else if len(args) > 0 {
 		fmt.Printf("TRC file: %s\n", args[0])
 	}
-	fmt.Printf("Total events: %d\n", result.TotalEvents)
+	if result.TotalEvents != nil {
+		fmt.Printf("Total events: %d\n", *result.TotalEvents)
+	} else {
+		// Сессия помечена как удаляемая: число событий недостоверно.
+		since := ""
+		if result.DeletingSince != nil {
+			since = result.DeletingSince.Format("2006-01-02 15:04:05")
+		}
+		fmt.Printf("Total events: n/a (session is being deleted since %s; retry trc delete to finish)\n", since)
+	}
 	if result.Header != nil {
 		fmt.Printf("Provider: %s  Server: %s  Version: %d.%d build %d\n",
 			result.Header.ProviderName, result.Header.ServerName,
@@ -667,6 +676,13 @@ func runTRCList(cmd *cobra.Command, args []string) error {
 		fmt.Printf("  %d  %s  name=%s  events=%d  size=%d  parsed=%s  use_count=%d\n",
 			s.ID, s.FilePath, s.SessionName, s.TotalEvents, s.FileSize,
 			s.ParsedAt.Format("2006-01-02 15:04:05"), s.UseCount)
+		if s.Deleting {
+			since := ""
+			if s.DeletingSince != nil {
+				since = s.DeletingSince.Format("2006-01-02 15:04:05")
+			}
+			fmt.Printf("    deleting=true since %s (deletion interrupted; retry trc delete/trc prune to finish)\n", since)
+		}
 	}
 	return nil
 }
