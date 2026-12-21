@@ -260,7 +260,9 @@ Short-формат SHALL возвращать идентификатор, кла
 
 Система SHALL вычислять `ParentID` и `Depth` для каждого события через `ComputeParentIDs` (`tree.go`) с использованием `IncrementalParentTracker` (`parent_tracker.go`): для каждого SPID поддерживается стек Starting-событий, и при поступлении Completed-события со стека снимается соответствующее Starting. Это восстанавливает вложенность вызовов без полного перестроения дерева.
 
-Для SPID, не содержащих Starting-событий, система SHALL использовать fallback-алгоритм интервального стека: события сортируются по start time, и для каждого события ищется ближайший открытый интервал с более высоким EventClass. ParentID и Depth вычисляются на основе этого интервального стека.
+Для SPID, не содержащих Starting-событий, система SHALL использовать fallback-алгоритм интервального стека: события сортируются по start time, и для каждого события ищется ближайший открытый интервал с более высоким EventClass. ParentID и Depth вычисляются на основе этого интервального стека. Fallback SHALL применяться ко всему SPID целиком (без разбиения на окна по числу событий), чтобы результат совпадал с `ComputeParentIDs`.
+
+При стриминг-парсинге в БД события SPID, для которого Starting ещё не встречен, SHALL записываться оптимистично с `ParentID = -1`, `Depth = 0`; после успешного завершения разбора для SPID, оставшихся без Starting, интервальный алгоритм SHALL применяться ко всем его событиям и корректировать сохранённые значения. При появлении первого Starting ранее записанные плоские значения для префикса SPID остаются корректными (в file-mode префикс до первого Starting также плоский).
 
 #### Scenario: Восстановление вложенности для пары Starting/Completed
 
@@ -278,9 +280,17 @@ Short-формат SHALL возвращать идентификатор, кла
 #### Scenario: Fallback для Completed-only SPID при стриминг-парсинге
 
 - **GIVEN** .trc файл с SPID 122, содержащим только `SP:Completed` и `SP:StmtCompleted` без Starting-событий
-- **WHEN** `IncrementalParentTracker` обрабатывает события последовательно
+- **WHEN** `IncrementalParentTracker` обрабатывает события последовательно и после завершения разбора выполняется финализация
 - **THEN** `SP:StmtCompleted` получает `ParentID` = ID `SP:Completed` (если интервал вложен)
 - **AND** `SP:Completed` получает `ParentID` = -1 (root), `Depth` = 0
+- **AND** вычисленные `ParentID`/`Depth` совпадают с интервальным алгоритмом `ComputeParentIDs` (file-mode)
+
+#### Scenario: Смешанный SPID — префикс до первого Starting плоский
+
+- **GIVEN** .trc файл с SPID 55, где сначала идут вложенные `SP:Completed` и `SP:StmtCompleted`, а затем первое событие `RPC:Starting`
+- **WHEN** вычисляются `ParentID`/`Depth` через `ComputeParentIDs` и через потоковую загрузку в БД
+- **THEN** оба события префикса имеют `ParentID = -1`, `Depth = 0` в обоих режимах
+- **AND** последующие события обрабатываются стеком Starting/Completed одинаково в обоих режимах
 
 ### Requirement: Fallback-вложенность для Completed-only трейсов
 
@@ -289,9 +299,11 @@ Short-формат SHALL возвращать идентификатор, кла
 Fallback SHALL активироваться только для SPID, у которых отсутствуют Starting-события (zero `*Starting` events). Для SPID, содержащих хотя бы одно Starting-событие, SHALL применяться существующий алгоритм Starting/Completed пар без изменений.
 
 Fallback SHALL применяться в трёх компонентах:
-- `IncrementalParentTracker` (`parent_tracker.go`) — при стриминг-парсинге: отслеживание интервального стека вместо Starting/Completed стека
+- `IncrementalParentTracker` (`parent_tracker.go`) — при стриминг-парсинге: накопление минимальных метаданных событий SPID без Starting и интервальный расчёт во время финализации
 - `ComputeParentIDs` (`tree.go`) — при файловом режиме: постфактум вычисление ParentID/Depth по интервалам
 - `LoadEventsForTree` (`store.go`) — при серверном режиме: загрузка событий с parent_id, вычисленными при парсинге, и построение дерева через recursive CTE без изменений (parent_id уже корректен)
+
+Интервальный расчёт SHALL выполняться по всему SPID целиком и давать одинаковый результат для file-mode и сохранённой сессии, независимо от числа событий SPID и границ батчей записи в БД.
 
 #### Scenario: Completed-only трейс с временной вложенностью
 
@@ -347,13 +359,20 @@ Fallback SHALL применяться в трёх компонентах:
 - **AND** `SP:StmtCompleted` в SPID 200 — корневой узел дерева SPID 200
 - **AND** между ними нет отношения родитель-потомок, несмотря на вложенность интервалов
 
+#### Scenario: Более 5000 событий Completed-only SPID — паритет с file-mode
+
+- **GIVEN** .trc файл с SPID 55, содержащим более 5000 Completed-событий с вложенными интервалами, без Starting-событий
+- **WHEN** выполняется `codebase trc parse file.trc` и затем строится дерево по сохранённой сессии
+- **THEN** распределение `parent_id`/`depth` всех событий SPID 55 совпадает с `ComputeParentIDs` (file-mode)
+- **AND** вложенность не обрезается на границах батчей или числа событий
+
 ### Requirement: Маппинг parent_id из offset в реальный id при сохранении в БД
 
 Система SHALL вставлять события в `trc_events` через COPY IN с явным `id = baseID + EventIndex`,
 где `baseID = COALESCE(MAX(id), 0) + 1 FROM trc_events` определяется перед вставкой,
 а `EventIndex` — 0-based порядковый индекс события в потоке (вычисляется `IncrementalParentTracker`).
 `parent_id` SHALL содержать `baseID + ParentID` если `ParentID >= 0`, иначе NULL —
-это реальный id строки родителя сразу после вставки, без post-insert маппинга.
+это реальный id строки родителя сразу после вставки. Для SPID без Starting, чьи события записаны оптимистично как корневые, система SHALL после успешного разбора выполнить батчевое обновление `parent_id`/`depth` только для событий, чьи вычисленные значения отличаются от записанных; общий post-insert маппинг всех событий SHALL NOT выполняться.
 
 После вставки всех батчей система SHALL синхронизировать sequence:
 `SELECT setval('trc_events_id_seq', (SELECT MAX(id) FROM trc_events))`.
@@ -381,16 +400,16 @@ Fallback SHALL применяться в трёх компонентах:
 
 - **GIVEN** TRC-сессия с 1.3M событий, которые вставлены через COPY IN батчами
 - **WHEN** `insertTRCEvents` завершает COPY IN с явным id
-- **THEN** post-insert маппинг (MapParentIDs) не выполняется
-- **AND** `parent_id` содержит корректные реальные id сразу после вставки
+- **THEN** общий post-insert маппинг (MapParentIDs) не выполняется
+- **AND** `parent_id` содержит корректные реальные id сразу после вставки для событий с известным родителем
 
 #### Scenario: Стриминг-парсинг файла с >1M событий без post-insert маппинга
 
 - **GIVEN** .trc файл с 1.3M событий, стриминг через `ParseFileToDB` батчами по 50K
-- **WHEN** `ParseFileToDB` завершает все батчи COPY IN
-- **THEN** `parent_id` в БД содержит корректные реальные id для всех 1.3M событий
-- **AND** post-insert маппинг (MapParentIDs) не выполняется
-- **AND** общее время вставки не превышает время COPY IN батчей (без дополнительного UPDATE)
+- **WHEN** `ParseFileToDB` завершает загрузку
+- **THEN** `parent_id` в БД содержит корректные реальные id для всех событий, включая completed-only SPID
+- **AND** общий post-insert маппинг (MapParentIDs) не выполняется
+- **AND** финальное обновление затрагивает только события completed-only SPID, требующие изменения `parent_id`/`depth`
 
 #### Scenario: Синхронизация sequence после вставки
 

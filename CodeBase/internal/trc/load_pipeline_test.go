@@ -37,23 +37,29 @@ func TestLoadPhases_DecodeExcludesCallback(t *testing.T) {
 		t.Fatalf("decode = %d мс, want 9 (4 + 5; 7 мс callback'ов исключены)", got)
 	}
 
-	want := "header=2ms first_event=3ms decode=9ms serialize=0ms copy=0ms batches=0 events=3 pipeline=21ms"
+	want := "header=2ms first_event=3ms decode=9ms serialize=0ms copy=0ms fixup=0ms fixup_rows=0 batches=0 events=3 pipeline=21ms"
 	if got := p.format(21*time.Millisecond, 3); got != want {
 		t.Fatalf("format:\n got  %s\n want %s", got, want)
 	}
 }
 
 // TestLoadPhases_FormatWithCopy — задача 5.1: строка фаз содержит время
-// сериализации и COPY по числу батчей; addCopy на nil-фазах — no-op.
+// сериализации, COPY и финальной коррекции parent_id; addCopy на nil-фазах —
+// no-op.
 func TestLoadPhases_FormatWithCopy(t *testing.T) {
 	var nilPhases *loadPhases
 	nilPhases.addCopy(time.Second, time.Second) // не паникует
+	nilPhases.addFixup(time.Second, 1)          // не паникует
 
 	p := &loadPhases{}
 	p.addCopy(100*time.Millisecond, 900*time.Millisecond)
 	p.addCopy(100*time.Millisecond, 900*time.Millisecond)
+	p.addFixup(150*time.Millisecond, 7)
 	got := p.format(2*time.Second, 100000)
-	for _, want := range []string{"serialize=200ms", "copy=1800ms", "batches=2", "events=100000", "pipeline=2000ms"} {
+	for _, want := range []string{
+		"serialize=200ms", "copy=1800ms", "fixup=150ms", "fixup_rows=7",
+		"batches=2", "events=100000", "pipeline=2000ms",
+	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("format %q не содержит %q", got, want)
 		}

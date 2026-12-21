@@ -247,48 +247,47 @@ func ComputeParentIDs(events []TRCEvent) {
 	}
 }
 
-// computeParentIDsInterval вычисляет ParentID и Depth для событий одного SPID
-// с использованием интервального вложения (fallback для Completed-only трейсов).
-// indices — индексы событий данного SPID в срезе events (в исходном порядке).
-func computeParentIDsInterval(events []TRCEvent, indices []int) {
-	type intervalEntry struct {
-		idx   int // индекс в events
-		start time.Time
-		end   time.Time
-		rank  int
-	}
+// intervalRecord — минимальные данные события для интервального алгоритма:
+// EventIndex/индекс в срезе, время начала и окончания, ранг EventClass.
+// Используется и file-mode (computeParentIDsInterval), и потоковым трекером
+// (Finalize), чтобы оба режима считали дерево одинаково.
+type intervalRecord struct {
+	idx   int
+	start time.Time
+	end   time.Time
+	rank  int
+}
 
-	var entries []intervalEntry
-	for _, idx := range indices {
-		ev := &events[idx]
-		start, ok := eventStartTime(ev)
-		if !ok {
-			continue
-		}
-		end, _ := eventEndTime(ev)
-		entries = append(entries, intervalEntry{
-			idx:   idx,
-			start: start,
-			end:   end,
-			rank:  eventClassRank(ev.EventClass),
-		})
-	}
+// intervalParent — результат интервального расчёта для одного события.
+type intervalParent struct {
+	idx      int
+	parentID int
+	depth    int
+}
 
-	// Сортируем по start time, сохраняя исходный порядок для равных временных меткам.
+// computeIntervalParents вычисляет ParentID и Depth для записей одного SPID
+// (или одного пакета метаданных) через временное вложение интервалов.
+// Записи сортируются стабильно по start time (входной срез меняет порядок);
+// одинаковый start сохраняет исходный порядок. Возвращает результаты в
+// порядке отсортированных записей; поле idx каждого результата — исходный
+// идентификатор записи (индекс события в срезе для file-mode или EventIndex
+// потокового трекера).
+func computeIntervalParents(entries []intervalRecord) []intervalParent {
+	// Сортируем по start time, сохраняя исходный порядок для равных временных меток.
 	sort.SliceStable(entries, func(i, j int) bool {
 		return entries[i].start.Before(entries[j].start)
 	})
 
 	type stackFrame struct {
-		idx   int // индекс в events
+		idx   int
 		depth int
 		rank  int
 		end   time.Time
 	}
 	var stack []stackFrame
+	results := make([]intervalParent, 0, len(entries))
 
 	for _, e := range entries {
-		// Pop событий, чей интервал уже закончился до start текущего.
 		for len(stack) > 0 {
 			top := stack[len(stack)-1]
 			if !top.end.Before(e.start) {
@@ -297,9 +296,8 @@ func computeParentIDsInterval(events []TRCEvent, indices []int) {
 			stack = stack[:len(stack)-1]
 		}
 
-		// Ищем родителя: ближайший открытый интервал с более высоким rank.
-		var parentIdx int = -1
-		var parentDepth int
+		parentIdx := -1
+		parentDepth := 0
 		for i := len(stack) - 1; i >= 0; i-- {
 			if stack[i].rank > e.rank {
 				parentIdx = stack[i].idx
@@ -308,21 +306,50 @@ func computeParentIDsInterval(events []TRCEvent, indices []int) {
 			}
 		}
 
-		ev := &events[e.idx]
+		depth := 0
 		if parentIdx >= 0 {
-			ev.ParentID = parentIdx
-			ev.Depth = parentDepth + 1
-		} else {
-			ev.ParentID = -1
-			ev.Depth = 0
+			depth = parentDepth + 1
 		}
+		results = append(results, intervalParent{
+			idx:      e.idx,
+			parentID: parentIdx,
+			depth:    depth,
+		})
 
 		stack = append(stack, stackFrame{
 			idx:   e.idx,
-			depth: ev.Depth,
+			depth: depth,
 			rank:  e.rank,
 			end:   e.end,
 		})
+	}
+	return results
+}
+
+// computeParentIDsInterval вычисляет ParentID и Depth для событий одного SPID
+// с использованием интервального вложения (fallback для Completed-only трейсов).
+// indices — индексы событий данного SPID в срезе events (в исходном порядке).
+func computeParentIDsInterval(events []TRCEvent, indices []int) {
+	entries := make([]intervalRecord, 0, len(indices))
+	for _, idx := range indices {
+		ev := &events[idx]
+		start, ok := eventStartTime(ev)
+		if !ok {
+			continue
+		}
+		end, _ := eventEndTime(ev)
+		entries = append(entries, intervalRecord{
+			idx:   idx,
+			start: start,
+			end:   end,
+			rank:  eventClassRank(ev.EventClass),
+		})
+	}
+
+	for _, res := range computeIntervalParents(entries) {
+		ev := &events[res.idx]
+		ev.ParentID = res.parentID
+		ev.Depth = res.depth
 	}
 }
 

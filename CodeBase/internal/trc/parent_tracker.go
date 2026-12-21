@@ -3,7 +3,6 @@ package trc
 import (
 	"sort"
 	"strings"
-	"time"
 )
 
 // trackerFrame — фрейм стека вызовов для IncrementalParentTracker:
@@ -15,35 +14,49 @@ type trackerFrame struct {
 	depth  int
 }
 
+// ParentFixup — исправление parent_id/depth для события completed-only SPID,
+// вычисленное при финализации потокового трекера. EventIndex — 0-based
+// индекс события в потоке (id = baseID + EventIndex), ParentIndex — индекс
+// родительского события (-1 для корня).
+type ParentFixup struct {
+	EventIndex  int
+	ParentIndex int
+	Depth       int
+}
+
 // IncrementalParentTracker вычисляет ParentID и Depth инкрементально во
 // время стриминга событий, вместо post-factum ComputeParentIDs по всему
 // массиву. Алгоритм идентичен ComputeParentIDs (tree.go): группировка по
 // SPID, стек Starting/Completed пар, ParentID = top of stack (или -1).
 //
 // Для SPID без Starting-событий (Completed-only) используется fallback:
-// события накапливаются в буфере pendingCompleted и обрабатываются
-// интервальным алгоритмом при flush (переполнение буфера, смена SPID,
-// завершение парсинга).
+// события получают оптимистичные ParentID = -1, Depth = 0 (в БД они уже
+// записаны с этими значениями), а в pendingMeta накапливаются только
+// минимальные интервальные метаданные. При первом Starting этого SPID
+// метаданные освобождаются (в file-mode префикс до первого Starting тоже
+// плоский), иначе интервальный алгоритм применяется в Finalize.
 type IncrementalParentTracker struct {
-	stacks           map[int][]trackerFrame // spid -> stack (normal mode)
-	idx              int                    // счётчик событий (0-based)
-	completedOnly    map[int]bool           // spid -> true если в completed-only режиме
-	pendingCompleted map[int][]*TRCEvent    // spid -> буфер Completed-событий
-	seenStarting     map[int]bool           // spid -> хотя бы один Starting был обработан
+	stacks       map[int][]trackerFrame // spid -> stack (normal mode)
+	idx          int                    // счётчик событий (0-based)
+	seenStarting map[int]bool           // spid -> хотя бы один Starting был обработан
+	pendingMeta  map[int][]intervalRecord
 }
 
 // NewIncrementalParentTracker создаёт новый трекер.
 func NewIncrementalParentTracker() *IncrementalParentTracker {
 	return &IncrementalParentTracker{
-		stacks:           make(map[int][]trackerFrame),
-		completedOnly:    make(map[int]bool),
-		pendingCompleted: make(map[int][]*TRCEvent),
-		seenStarting:     make(map[int]bool),
+		stacks:       make(map[int][]trackerFrame),
+		seenStarting: make(map[int]bool),
+		pendingMeta:  make(map[int][]intervalRecord),
 	}
 }
 
 // Process обрабатывает одно событие: заполняет ParentID, Depth и EventIndex.
 // Должна вызываться последовательно для каждого события в порядке потока.
+//
+// Контракт метаданных: для SPID без Starting в pendingMeta попадают только
+// события с валидным StartTime; события без SPID и без StartTime остаются
+// корневыми (-1/0) и метаданных не требуют.
 func (t *IncrementalParentTracker) Process(ev *TRCEvent) {
 	ev.EventIndex = t.idx
 	ev.ParentID = -1
@@ -69,25 +82,27 @@ func (t *IncrementalParentTracker) processWithSPID(ev *TRCEvent, spid int) {
 
 	// Starting ещё не было для этого SPID.
 	if strings.HasSuffix(name, "Starting") {
-		// Первый Starting — сбрасываем буфер, переключаемся в normal mode.
-		if t.completedOnly[spid] {
-			t.flushPendingCompleted(spid)
-			t.completedOnly[spid] = false
-		}
+		// Первый Starting — префикс в file-mode плоский, метаданные больше
+		// не нужны, переключаемся в normal mode.
+		delete(t.pendingMeta, spid)
 		t.seenStarting[spid] = true
 		t.processNormal(ev, spid)
 		return
 	}
 
-	// Не Starting, Starting ещё не было — накапливаем в буфере.
-	t.completedOnly[spid] = true
-	t.pendingCompleted[spid] = append(t.pendingCompleted[spid], ev)
-
-	// Если буфер переполнен — flush.
-	const pendingFlushThreshold = 5000
-	if len(t.pendingCompleted[spid]) >= pendingFlushThreshold {
-		t.flushPendingCompleted(spid)
+	// Не Starting, Starting ещё не было — событие остаётся оптимистично
+	// корневым (-1/0), а в метаданные попадает только при валидном StartTime.
+	start, ok := eventStartTime(ev)
+	if !ok {
+		return
 	}
+	end, _ := eventEndTime(ev)
+	t.pendingMeta[spid] = append(t.pendingMeta[spid], intervalRecord{
+		idx:   ev.EventIndex,
+		start: start,
+		end:   end,
+		rank:  eventClassRank(ev.EventClass),
+	})
 }
 
 // processNormal обрабатывает событие в normal (стековом) режиме.
@@ -130,94 +145,37 @@ func (t *IncrementalParentTracker) processNormal(ev *TRCEvent, spid int) {
 	}
 }
 
-// flushPendingCompleted обрабатывает накопленный буфер Completed-событий
-// интервальным алгоритмом, присваивая ParentID и Depth, затем очищает буфер.
-func (t *IncrementalParentTracker) flushPendingCompleted(spid int) {
-	pending := t.pendingCompleted[spid]
-	if len(pending) == 0 {
-		return
+// Finalize завершает обработку: для каждого SPID, оставшегося completed-only,
+// применяет общий интервальный алгоритм по всему SPID и возвращает только
+// исправления, отличающиеся от оптимистично записанных (-1/0). Вызывается
+// после успешного завершения разбора (при ошибке разбора не вызывается).
+func (t *IncrementalParentTracker) Finalize() []ParentFixup {
+	var fixups []ParentFixup
+	spids := make([]int, 0, len(t.pendingMeta))
+	for spid := range t.pendingMeta {
+		spids = append(spids, spid)
 	}
+	sort.Ints(spids)
 
-	type entry struct {
-		ev    *TRCEvent
-		start time.Time
-		end   time.Time
-		rank  int
-	}
-
-	var entries []entry
-	for _, ev := range pending {
-		start, ok := eventStartTime(ev)
-		if !ok {
+	for _, spid := range spids {
+		metas := t.pendingMeta[spid]
+		delete(t.pendingMeta, spid)
+		if len(metas) == 0 {
 			continue
 		}
-		end, _ := eventEndTime(ev)
-		entries = append(entries, entry{
-			ev:    ev,
-			start: start,
-			end:   end,
-			rank:  eventClassRank(ev.EventClass),
-		})
+		for _, res := range computeIntervalParents(metas) {
+			if res.parentID == -1 && res.depth == 0 {
+				continue
+			}
+			fixups = append(fixups, ParentFixup{
+				EventIndex:  res.idx,
+				ParentIndex: res.parentID,
+				Depth:       res.depth,
+			})
+		}
 	}
-
-	// Сортируем по start time.
-	sort.SliceStable(entries, func(i, j int) bool {
-		return entries[i].start.Before(entries[j].start)
+	sort.Slice(fixups, func(i, j int) bool {
+		return fixups[i].EventIndex < fixups[j].EventIndex
 	})
-
-	type stackFrame struct {
-		idx   int
-		depth int
-		rank  int
-		end   time.Time
-	}
-	var stack []stackFrame
-
-	for _, e := range entries {
-		// Pop закрытых интервалов.
-		for len(stack) > 0 {
-			top := stack[len(stack)-1]
-			if !top.end.Before(e.start) {
-				break
-			}
-			stack = stack[:len(stack)-1]
-		}
-
-		// Ищем родителя.
-		var parentIdx int = -1
-		var parentDepth int
-		for i := len(stack) - 1; i >= 0; i-- {
-			if stack[i].rank > e.rank {
-				parentIdx = stack[i].idx
-				parentDepth = stack[i].depth
-				break
-			}
-		}
-
-		if parentIdx >= 0 {
-			e.ev.ParentID = parentIdx
-			e.ev.Depth = parentDepth + 1
-		} else {
-			e.ev.ParentID = -1
-			e.ev.Depth = 0
-		}
-
-		stack = append(stack, stackFrame{
-			idx:   e.ev.EventIndex,
-			depth: e.ev.Depth,
-			rank:  e.rank,
-			end:   e.end,
-		})
-	}
-
-	// Очищаем буфер.
-	t.pendingCompleted[spid] = nil
-}
-
-// Flush обрабатывает все накопленные буферы pendingCompleted для всех SPID.
-// Должна вызываться после завершения стриминга всех событий.
-func (t *IncrementalParentTracker) Flush() {
-	for spid := range t.pendingCompleted {
-		t.flushPendingCompleted(spid)
-	}
+	return fixups
 }

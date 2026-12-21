@@ -21,6 +21,12 @@ import (
 // Использует trcBatchSize (настраивается через SetBatchSize).
 // Это позволяет парсить файлы размером > 1 ГБ без исчерпания RAM.
 //
+// Для completed-only SPID события пишутся оптимистично с parent_id NULL /
+// depth 0; после успешного разбора финализация трекера (интервальный расчёт
+// по минимальным метаданным) даёт исправления, которые применяются батчевым
+// UPDATE (applyParentFixups) до синхронизации sequence и обновления сессии.
+// Результат parent_id/depth совпадает с file-mode (ComputeParentIDs).
+//
 // Формат файла определяется по сигнатуре содержимого (DetectFormat).
 // Для бинарного .trc используется streaming через parseEventsStreamingCB.
 // Для XML — token-based streaming через parseXMLReaderCB.
@@ -123,16 +129,28 @@ func ParseFileToDB(ctx context.Context, path, sessionName string, db *store.DB) 
 	}
 	produceErr, writeErr := pipe.run(produce, write)
 	totalEvents = pipe.totalEvents
-	util.Diag.Printf("trc: load phases %s", phases.format(time.Since(t0), totalEvents))
-
-	// Если парсинг завершился с ошибкой — возвращаем (сессия уже создана,
-	// вызывающая сторона знает sessionID для очистки).
 	if writeErr != nil {
+		util.Diag.Printf("trc: load phases %s", phases.format(time.Since(t0), totalEvents))
 		return sessionID, totalEvents, writeErr
 	}
 	if produceErr != nil {
+		util.Diag.Printf("trc: load phases %s", phases.format(time.Since(t0), totalEvents))
 		return sessionID, totalEvents, fmt.Errorf("trc: parse events %s: %w", path, produceErr)
 	}
+
+	// Финальная коррекция parent_id/depth для completed-only SPID: события уже
+	// вставлены с оптимистичными -1/0, интервальный расчёт трекера выполнен
+	// при финализации. Обновляем только изменившиеся строки.
+	if len(pipe.fixups) > 0 {
+		fixupStart := time.Now()
+		updated, uerr := applyParentFixupsFn(ctx, db, sessionID, baseID, pipe.fixups)
+		phases.addFixup(time.Since(fixupStart), updated)
+		if uerr != nil {
+			util.Diag.Printf("trc: load phases %s", phases.format(time.Since(t0), totalEvents))
+			return sessionID, totalEvents, fmt.Errorf("failed to fixup trc_events parents: %w", uerr)
+		}
+	}
+	util.Diag.Printf("trc: load phases %s", phases.format(time.Since(t0), totalEvents))
 	sourceFormat := sourceFormatOf(fmtDetected)
 
 	// Синхронизируем sequence после вставки с явными id.

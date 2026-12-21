@@ -14,9 +14,11 @@ import (
 const trcHeaderBufSize = 65536
 
 // loadPhases — тайминги фаз загрузки для лога команды (change
-// speedup-session-load). Фазы продюсера (header, firstEvent, decode) и
-// потребителя (serialize, copy) пишутся разными горутинами в разные поля;
-// итог читается после завершения run (happens-before через канал исхода).
+// speedup-session-load; change fix-trc-completed-only-parentids добавил
+// фазу fixup). Фазы продюсера (header, firstEvent, decode) и потребителя
+// (serialize, copy) пишутся разными горутинами в разные поля; fixup пишет
+// ParseFileToDB после завершения run; итог читается после завершения run
+// (happens-before через канал исхода).
 //
 // decode — время парсера МЕЖДУ callback'ами, без времени самих
 // callback'ов: в callback синхронно выполняются трекер родителя, накопление
@@ -30,6 +32,8 @@ type loadPhases struct {
 	decodeNs     int64
 	serializeNs  int64
 	copyNs       int64
+	fixupNs      int64
+	fixupRows    int64
 	batches      int
 	seenFirst    bool
 	lastExit     time.Time
@@ -69,6 +73,16 @@ func (p *loadPhases) addCopy(serialize, copy time.Duration) {
 	p.batches++
 }
 
+// addFixup учитывает фазу финальной коррекции parent_id/depth для
+// completed-only SPID; rows — число обновлённых строк.
+func (p *loadPhases) addFixup(d time.Duration, rows int) {
+	if p == nil {
+		return
+	}
+	p.fixupNs += int64(d)
+	p.fixupRows += int64(rows)
+}
+
 // format — одна строка с разбивкой фаз для лога команды; total — время
 // работы конвейера (в конвейерном режиме decode перекрывается с copy, поэтому
 // сумма фаз может превышать total).
@@ -79,8 +93,8 @@ func (p *loadPhases) format(total time.Duration, events int) string {
 		}
 		return ns / int64(time.Millisecond)
 	}
-	return fmt.Sprintf("header=%dms first_event=%dms decode=%dms serialize=%dms copy=%dms batches=%d events=%d pipeline=%dms",
-		ms(p.headerNs), ms(p.firstEventNs), ms(p.decodeNs), ms(p.serializeNs), ms(p.copyNs), p.batches, events, ms(int64(total)))
+	return fmt.Sprintf("header=%dms first_event=%dms decode=%dms serialize=%dms copy=%dms fixup=%dms fixup_rows=%d batches=%d events=%d pipeline=%dms",
+		ms(p.headerNs), ms(p.firstEventNs), ms(p.decodeNs), ms(p.serializeNs), ms(p.copyNs), ms(p.fixupNs), p.fixupRows, p.batches, events, ms(int64(total)))
 }
 
 // sourceFormatOf — source_format сессии по детектированному формату.
@@ -99,10 +113,11 @@ func sourceFormatOf(fmtDetected Format) string {
 // + накопление батча) и потребитель (сериализация + COPY) работают
 // параллельно через канал глубины 2 — разбор батча N+1 перекрывает запись
 // батча N; пиковая память — ~3 батча. Копия события попадает в батч в момент
-// callback'а, как и в прежнем последовательном пути (tracker.Process →
-// копия → позже flushPendingCompleted), поэтому результат (id, parent_id,
-// depth) идентичен. totalEvents и фазы пишет только продюсер; потребитель
-// читает их после получения исхода продюсера.
+// callback'а: для SPID с Starting parent/depth уже вычислены трекером, для
+// completed-only SPID событие пишется оптимистично с -1/0, а после
+// успешного разбора финализация трекера возвращает исправления (fixup),
+// которые применяются к БД отдельной фазой. totalEvents и фазы пишет только
+// продюсер; потребитель читает их после получения исхода продюсера.
 type loadPipeline struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -112,6 +127,7 @@ type loadPipeline struct {
 	tracker     *IncrementalParentTracker
 	batch       []TRCEvent
 	totalEvents int
+	fixups      []ParentFixup
 }
 
 func newLoadPipeline(ctx context.Context, phases *loadPhases) *loadPipeline {
@@ -171,8 +187,9 @@ func (p *loadPipeline) emit() error {
 
 // run запускает продюсер (produce вызывает cb на каждое событие) и выполняет
 // потребителя (write — по одному полному батчу) до завершения продюсера.
-// После успешного разбора продюсер вызывает tracker.Flush (fallback
-// completed-only SPID) и передаёт остаток батча. Ошибка write отменяет
+// После успешного разбора продюсер финализирует трекер (исправления
+// completed-only SPID попадают в fixups; при ошибке разбора финализация не
+// выполняется) и передаёт остаток батча. Ошибка write отменяет
 // конвейер: продюсер останавливается на ближайшем callback/emit, а
 // оставшиеся в канале батчи дренируются уже без вызова write (никакой
 // сериализации и COPY после первой ошибки); обе ошибки возвращаются
@@ -184,7 +201,7 @@ func (p *loadPipeline) run(produce func(cb func(ev *TRCEvent) error) error, writ
 		defer close(p.batches)
 		err := produce(p.callback)
 		if err == nil {
-			p.tracker.Flush()
+			p.fixups = p.tracker.Finalize()
 			err = p.emit()
 		}
 		p.outcome <- err

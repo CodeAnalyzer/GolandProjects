@@ -103,6 +103,9 @@ func SaveSession(ctx context.Context, db *store.DB, result *TRCParseResult, file
 // (parent_tracker.go) как 0-based индекс родительского события в потоке.
 // EventIndex — 0-based порядковый номер события. При COPY IN вставляется явный
 // id = baseID + EventIndex, а parent_id = baseID + ParentID (если >= 0, иначе NULL).
+// Для completed-only SPID события сначала вставляются оптимистично с NULL/0,
+// затем applyParentFixups обновляет только изменившиеся parent_id/depth
+// (допустимо только для таких строк; общий post-insert маппинг не выполняется).
 // baseID = COALESCE(MAX(id), 0) + 1 определяется перед вставкой. После вставки
 // sequence синхронизируется через syncSequence.
 //
@@ -213,6 +216,77 @@ func insertTRCEventsTimed(ctx context.Context, db *store.DB, events []TRCEvent, 
 
 	phases.addCopy(serializeTime, time.Since(copyStart))
 	return nil
+}
+
+// applyParentFixupsFn — seam для тестов: позволяет проверить, что финальный
+// fixup не вызывается для плоского completed-only и normal-mode трейсов.
+// ВАЖНО: мутабельная пакетная переменная без синхронизации — тесты,
+// подменяющие её (и соседние с ними), нельзя запускать с t.Parallel.
+var applyParentFixupsFn = applyParentFixups
+
+// applyParentFixups обновляет parent_id/depth в trc_events для исправлений
+// completed-only SPID (оптимистичная запись -1/0 уже в БД, меняются только
+// строки, где интервальный расчёт дал другого родителя/глубину). Реализация:
+// TEMP-таблица + COPY исправлений + один UPDATE ... FROM в одной транзакции
+// (замер на 1.287M строк: ~18с против ~59с у батчевых UPDATE ... VALUES).
+// Возвращает число обновлённых строк.
+func applyParentFixups(ctx context.Context, db *store.DB, sessionID, baseID int64, fixups []ParentFixup) (int, error) {
+	if len(fixups) == 0 {
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("apply trc_events parent fixups cancelled: %w", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx,
+		`CREATE TEMP TABLE trc_parent_fixups (id BIGINT, parent_id BIGINT, depth INTEGER) ON COMMIT DROP`); err != nil {
+		return 0, err
+	}
+	stmt, err := tx.PrepareContext(ctx, pq.CopyIn("trc_parent_fixups", "id", "parent_id", "depth"))
+	if err != nil {
+		return 0, err
+	}
+	for _, f := range fixups {
+		var parentID any
+		if f.ParentIndex >= 0 {
+			parentID = baseID + int64(f.ParentIndex)
+		}
+		if _, err := stmt.Exec(baseID+int64(f.EventIndex), parentID, f.Depth); err != nil {
+			_ = stmt.Close()
+			return 0, err
+		}
+	}
+	if _, err := stmt.Exec(); err != nil {
+		_ = stmt.Close()
+		return 0, err
+	}
+	if err := stmt.Close(); err != nil {
+		return 0, err
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE trc_events AS e SET parent_id = f.parent_id, depth = f.depth
+		 FROM trc_parent_fixups AS f
+		 WHERE e.id = f.id AND e.session_id = $1`, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if int(n) != len(fixups) {
+		return 0, fmt.Errorf("trc_events parent fixup affected %d rows, want %d", n, len(fixups))
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int(n), nil
 }
 
 // getBaseID возвращает следующий доступный id для trc_events:
