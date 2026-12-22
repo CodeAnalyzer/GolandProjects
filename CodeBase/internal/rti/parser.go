@@ -72,30 +72,97 @@ type stackEntry struct {
 
 // ParseFile парсит RTI-лог и возвращает структурированный результат.
 func ParseFile(path string) (*RTIParseResult, error) {
-	// Читаем весь файл для определения кодировки — RTI-логи могут начинаться
-	// с ASCII-трассировки, а кириллица появляться позже в RetValContext
-	data, err := os.ReadFile(path)
+	return ParseFileProgress(path, nil)
+}
+
+// rtiReadChunkSize — размер блока чтения файла для прогресса фазы read.
+const rtiReadChunkSize = 1 << 20
+
+// rtiParseProgressStep — частота обновлений снимка прогресса в цикле разбора
+// строк (не на каждой строке, чтобы не платить за мьютекс в горячем цикле).
+const rtiParseProgressStep = 10000
+
+// ParseFileProgress — вариант ParseFile с заполнением sink прогресса (nil
+// допустим): фазы read (чтение файла блоками), decode (только для не-UTF-8),
+// parse (строки и байты контента). Результат идентичен ParseFile.
+func ParseFileProgress(path string, sink *ProgressSink) (*RTIParseResult, error) {
+	var fileSize int64
+	if fi, err := os.Stat(path); err == nil {
+		fileSize = fi.Size()
+	}
+	sink.Update(func(p *LoadProgress) {
+		p.Phase = "read"
+		p.FileSize = fileSize
+		p.BytesRead = 0
+	})
+	data, err := readFileProgress(path, sink)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read RTI file: %w", err)
 	}
 	enc := encoding.DetectFromBytes(data)
 
-	fi, _ := os.Stat(path)
-	fileSize := int64(0)
-	if fi != nil {
-		fileSize = fi.Size()
+	if fileSize == 0 {
+		fileSize = int64(len(data))
 	}
-
-	content, err := decodeData(data, enc)
+	content, err := decodeDataProgress(data, enc, sink)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode RTI file: %w", err)
 	}
+	return parseContentProgress(content, path, fileSize, sink)
+}
 
-	return parseContent(content, path, fileSize)
+// readFileProgress читает файл целиком блоками по rtiReadChunkSize, обновляя
+// в sink фазу read и накопленное число прочитанных байтов.
+func readFileProgress(path string, sink *ProgressSink) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	buf := make([]byte, rtiReadChunkSize)
+	var data []byte
+	var total int64
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			data = append(data, buf[:n]...)
+			total += int64(n)
+			if sink != nil {
+				sink.Update(func(p *LoadProgress) {
+					p.Phase = "read"
+					p.BytesRead = total
+				})
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
+	}
+	return data, nil
+}
+
+// decodeDataProgress — decodeData с фазой decode для не-UTF-8 кодировок
+// (для UTF-8 фаза пропускается).
+func decodeDataProgress(data []byte, enc encoding.Encoding, sink *ProgressSink) (string, error) {
+	if enc != encoding.UTF8 {
+		sink.Update(func(p *LoadProgress) { p.Phase = "decode" })
+	}
+	return decodeData(data, enc)
 }
 
 // parseContent парсит декодированный контент RTI-лога.
 func parseContent(content, filePath string, fileSize int64) (*RTIParseResult, error) {
+	return parseContentProgress(content, filePath, fileSize, nil)
+}
+
+// parseContentProgress — parseContent с обновлением sink: фаза parse,
+// число разобранных строк и байт контента (каждые rtiParseProgressStep строк
+// и по завершении цикла).
+func parseContentProgress(content, filePath string, fileSize int64, sink *ProgressSink) (*RTIParseResult, error) {
 	result := &RTIParseResult{}
 	result.Summary.FilePath = filePath
 	result.Summary.FileSize = fileSize
@@ -137,10 +204,26 @@ func parseContent(content, filePath string, fileSize int64) (*RTIParseResult, er
 	buf := make([]byte, 0, 1<<20)
 	scanner.Buffer(buf, 1<<20)
 	lineNum := 0
+	consumed := 0
+	contentSize := len(content)
 
 	for scanner.Scan() {
 		lineNum++
 		line := scanner.Text()
+		consumed += len(line) + 1
+		if sink != nil && lineNum%rtiParseProgressStep == 0 {
+			br := int64(consumed)
+			if br > int64(contentSize) {
+				br = int64(contentSize)
+			}
+			lines := lineNum
+			sink.Update(func(p *LoadProgress) {
+				p.Phase = "parse"
+				p.Lines = lines
+				p.BytesRead = br
+				p.ContentSize = contentSize
+			})
+		}
 
 		// Клиентское событие: если сейчас накапливается тело клиентского события
 		// (pendingClient != nil), и текущая строка не похожа на начало нового
@@ -494,6 +577,19 @@ func parseContent(content, filePath string, fileSize int64) (*RTIParseResult, er
 		if strings.TrimSpace(line) != "" {
 			result.UnparsedLines++
 		}
+	}
+
+	if sink != nil {
+		br := int64(consumed)
+		if br > int64(contentSize) {
+			br = int64(contentSize)
+		}
+		sink.Update(func(p *LoadProgress) {
+			p.Phase = "parse"
+			p.Lines = lineNum
+			p.BytesRead = br
+			p.ContentSize = contentSize
+		})
 	}
 
 	if pendingClient != nil {

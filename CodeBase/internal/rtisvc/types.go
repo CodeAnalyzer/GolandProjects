@@ -13,8 +13,10 @@ type SessionSource struct {
 }
 
 // ParseOptions — параметры парсинга; Name — явно заданное имя сессии.
+// Progress — необязательный sink прогресса (nil — без учёта, например MCP).
 type ParseOptions struct {
-	Name string
+	Name     string
+	Progress *rti.ProgressSink
 }
 
 // DeleteParams — параметры удаления: ровно один из SessionID/Name.
@@ -23,6 +25,8 @@ type DeleteParams struct {
 	Name      string
 	// Hard — окончательное удаление мимо счётчика использования.
 	Hard bool
+	// Progress — необязательный sink прогресса (nil — MCP/без прогресса).
+	Progress *rti.ProgressSink
 }
 
 // PruneParams — параметры очистки: KeepLast и KeepHours взаимоисключающие.
@@ -30,6 +34,8 @@ type DeleteParams struct {
 type PruneParams struct {
 	KeepLast  *int
 	KeepHours *int
+	// Progress — необязательный sink прогресса (nil — MCP/без прогресса).
+	Progress *rti.ProgressSink
 }
 
 // TimelineFilter — alias for rti.TimelineFilter.

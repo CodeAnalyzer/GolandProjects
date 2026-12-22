@@ -73,9 +73,9 @@ func ExecuteParse(ctx context.Context, db *store.DB, filePath string, opts Parse
 		return nil, fmt.Errorf("file_path is required")
 	}
 	if db != nil {
-		return executeParseDB(ctx, db, filePath, opts.Name)
+		return executeParseDB(ctx, db, filePath, opts.Name, opts.Progress)
 	}
-	result, err := trc.ParseFile(filePath)
+	result, err := trc.ParseFileProgress(filePath, opts.Progress)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse trc file: %w", err)
 	}
@@ -88,8 +88,27 @@ func ExecuteParse(ctx context.Context, db *store.DB, filePath string, opts Parse
 
 // executeParseDB разбирает файл с сохранением в БД и reuse существующей
 // сессии по ключу (file_hash, parser_version).
-func executeParseDB(ctx context.Context, db *store.DB, filePath, explicitName string) (*ParseResult, error) {
-	fileHash, err := util.FileHash(filePath)
+func executeParseDB(ctx context.Context, db *store.DB, filePath, explicitName string, sink *trc.ProgressSink) (*ParseResult, error) {
+	fileSize := int64(0)
+	if fi, serr := os.Stat(filePath); serr == nil {
+		fileSize = fi.Size()
+	}
+	sink.Update(func(p *trc.LoadProgress) {
+		p.Phase = "hash"
+		if fileSize > 0 {
+			p.FileSize = fileSize
+		}
+	})
+	var onHashRead func(int64)
+	if sink != nil {
+		onHashRead = func(read int64) {
+			sink.Update(func(p *trc.LoadProgress) {
+				p.Phase = "hash"
+				p.BytesRead = read
+			})
+		}
+	}
+	fileHash, err := util.FileHashProgress(filePath, onHashRead)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse trc file: %w", err)
 	}
@@ -114,7 +133,7 @@ func executeParseDB(ctx context.Context, db *store.DB, filePath, explicitName st
 	if sessionName == "" {
 		sessionName = filepath.Base(filePath)
 	}
-	sessionID, totalEvents, err := trc.ParseFileToDB(ctx, filePath, sessionName, db)
+	sessionID, totalEvents, err := trc.ParseFileToDBProgress(ctx, filePath, sessionName, db, sink)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse trc file: %w", err)
 	}
@@ -215,7 +234,7 @@ func ExecuteSummary(ctx context.Context, db *store.DB, src SessionSource) (*Summ
 			return nil, fmt.Errorf("session %d not found: %w", src.SessionID, err)
 		}
 		result := &SummaryResult{
-			Session:      session,
+			Session:       session,
 			Deleting:      session.Deleting,
 			DeletingSince: session.DeletingSince,
 		}
@@ -706,6 +725,7 @@ func ExecuteDelete(ctx context.Context, db *store.DB, p DeleteParams) (*DeleteRe
 				}, nil
 			}
 		}
+		updateDeleteProgress(p.Progress, 1, 1, p.SessionID)
 		if err := trc.DeleteSession(ctx, db, p.SessionID); err != nil {
 			return nil, err
 		}
@@ -732,7 +752,11 @@ func ExecuteDelete(ctx context.Context, db *store.DB, p DeleteParams) (*DeleteRe
 		}
 	}
 	var deletedIDs, decrementedIDs []int64
-	for _, id := range ids {
+	for i, id := range ids {
+		// Sink обновляется перед итерацией: исход «декремент или удаление»
+		// заранее неизвестен; при декременте операция мгновенная и завершается
+		// до первого кадра тикера.
+		updateDeleteProgress(p.Progress, i+1, len(ids), id)
 		deleted, err := deleteOrRelease(ctx, db, id, p.Hard)
 		if err != nil {
 			return nil, err
@@ -778,6 +802,16 @@ func deleteOrRelease(ctx context.Context, db *store.DB, sessionID int64, hard bo
 	return true, trc.DeleteSession(ctx, db, sessionID)
 }
 
+// updateDeleteProgress обновляет sink удаления/очистки (nil-sink — no-op).
+func updateDeleteProgress(sink *trc.ProgressSink, idx, total int, id int64) {
+	sink.Update(func(p *trc.LoadProgress) {
+		p.Phase = "delete"
+		p.SessionID = id
+		p.SessionIndex = idx
+		p.SessionTotal = total
+	})
+}
+
 // ExecutePrune удаляет старые сессии: последние KeepLast либо старше KeepHours.
 func ExecutePrune(ctx context.Context, db *store.DB, p PruneParams) (*PruneResult, error) {
 	if p.KeepLast != nil && p.KeepHours != nil {
@@ -795,7 +829,9 @@ func ExecutePrune(ctx context.Context, db *store.DB, p PruneParams) (*PruneResul
 
 	if p.KeepHours != nil {
 		cutoff := time.Now().Add(-time.Duration(*p.KeepHours) * time.Hour)
-		deleted, err := trc.PruneSessionsOlderThan(ctx, db, cutoff)
+		deleted, err := trc.PruneSessionsOlderThanProgress(ctx, db, cutoff, func(idx, total int, id int64) {
+			updateDeleteProgress(p.Progress, idx, total, id)
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -813,7 +849,9 @@ func ExecutePrune(ctx context.Context, db *store.DB, p PruneParams) (*PruneResul
 	if keepLast < 0 {
 		return nil, fmt.Errorf("keep_last must be >= 0")
 	}
-	deleted, err := trc.PruneSessions(ctx, db, keepLast)
+	deleted, err := trc.PruneSessionsProgress(ctx, db, keepLast, func(idx, total int, id int64) {
+		updateDeleteProgress(p.Progress, idx, total, id)
+	})
 	if err != nil {
 		return nil, err
 	}

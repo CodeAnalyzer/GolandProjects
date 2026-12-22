@@ -134,7 +134,19 @@ func runRTIParse(cmd *cobra.Command, args []string) error {
 		return dbErr
 	}
 	defer closeDB(db)
-	result, err := rtisvc.ExecuteParse(ctx, db, args[0], rtisvc.ParseOptions{Name: rtiSessionName})
+	var sink *rti.ProgressSink
+	var prog *lineProgress
+	if parseProgressEnabled(rtiOutputJSON) {
+		sink = &rti.ProgressSink{}
+		prog = startLineProgress(100*time.Millisecond, func(frame string) string {
+			return rtiParseLine(frame, args[0], sink.Snapshot())
+		})
+		defer prog.stop()
+	}
+	result, err := rtisvc.ExecuteParse(ctx, db, args[0], rtisvc.ParseOptions{Name: rtiSessionName, Progress: sink})
+	if prog != nil {
+		prog.stop()
+	}
 	if err != nil {
 		return err
 	}
@@ -532,11 +544,24 @@ func runRTIDelete(cmd *cobra.Command, args []string) error {
 		return dbErr
 	}
 	defer closeDB(db)
+	var sink *rti.ProgressSink
+	var prog *lineProgress
+	if parseProgressEnabled(rtiOutputJSON) {
+		sink = &rti.ProgressSink{}
+		prog = startLineProgress(100*time.Millisecond, func(frame string) string {
+			return rtiDeleteLine(frame, sink.Snapshot())
+		})
+		defer prog.stop()
+	}
 	result, err := rtisvc.ExecuteDelete(ctx, db, rtisvc.DeleteParams{
 		SessionID: rtiSessionID,
 		Name:      rtiSessionName,
 		Hard:      rtiDeleteHard,
+		Progress:  sink,
 	})
+	if prog != nil {
+		prog.stop()
+	}
 	if err != nil {
 		return err
 	}
@@ -588,7 +613,20 @@ func runRTIPrune(cmd *cobra.Command, args []string) error {
 		return dbErr
 	}
 	defer closeDB(db)
+	var sink *rti.ProgressSink
+	var prog *lineProgress
+	if parseProgressEnabled(rtiOutputJSON) {
+		sink = &rti.ProgressSink{}
+		prog = startLineProgress(100*time.Millisecond, func(frame string) string {
+			return rtiDeleteLine(frame, sink.Snapshot())
+		})
+		defer prog.stop()
+	}
+	params.Progress = sink
 	result, err := rtisvc.ExecutePrune(ctx, db, params)
+	if prog != nil {
+		prog.stop()
+	}
 	if err != nil {
 		return err
 	}

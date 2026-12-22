@@ -624,7 +624,17 @@ func DeleteSessionIDs(ctx context.Context, db *store.DB, ids []int64) error {
 // deleteSessionIDs удаляет набор сессий, последовательно очищая события тем же
 // порядком, что и DeleteSession.
 func deleteSessionIDs(ctx context.Context, db *store.DB, ids []int64) error {
-	for _, sessionID := range ids {
+	return deleteSessionIDsProgress(ctx, db, ids, nil)
+}
+
+// deleteSessionIDsProgress — deleteSessionIDs с callback onSession перед
+// удалением каждой сессии (idx 1..total); onSession может быть nil.
+func deleteSessionIDsProgress(ctx context.Context, db *store.DB, ids []int64, onSession func(idx, total int, id int64)) error {
+	total := len(ids)
+	for i, sessionID := range ids {
+		if onSession != nil {
+			onSession(i+1, total, sessionID)
+		}
 		if err := deleteSessionData(ctx, db, sessionID); err != nil {
 			return err
 		}
@@ -695,6 +705,14 @@ func deleteSessionData(ctx context.Context, db *store.DB, sessionID int64) error
 // пакетное удаление событий с последующим удалением сессий; помеченные
 // как удаляемые добираются независимо от окна (не занимают слоты keep_last).
 func PruneSessions(ctx context.Context, db *store.DB, keepLast int) (int64, error) {
+	return PruneSessionsProgress(ctx, db, keepLast, nil)
+}
+
+// PruneSessionsProgress — вариант PruneSessions с callback onSession(idx,
+// total, id), вызываемым перед удалением каждой сессии (idx 1..total).
+// При keepLast=0 (TRUNCATE) callback не вызывается. VACUUM ANALYZE остаётся
+// внутри store; путь prune единый для CLI и MCP.
+func PruneSessionsProgress(ctx context.Context, db *store.DB, keepLast int, onSession func(idx, total int, id int64)) (int64, error) {
 	if keepLast == 0 {
 		// Подсчитать количество сессий до TRUNCATE
 		var count int64
@@ -715,7 +733,7 @@ func PruneSessions(ctx context.Context, db *store.DB, keepLast int) (int64, erro
 		return 0, err
 	}
 
-	if err := deleteSessionIDs(ctx, db, ids); err != nil {
+	if err := deleteSessionIDsProgress(ctx, db, ids, onSession); err != nil {
 		return 0, err
 	}
 	// VACUUM ANALYZE после массового удаления (ошибка не критична)
@@ -754,12 +772,18 @@ func FindPruneSessionIDs(ctx context.Context, db *store.DB, keepLast int) ([]int
 // PruneSessionsOlderThan удаляет сессии с parsed_at < cutoff, а также все
 // помеченные как удаляемые (deleting_since) независимо от cutoff.
 func PruneSessionsOlderThan(ctx context.Context, db *store.DB, cutoff time.Time) (int64, error) {
+	return PruneSessionsOlderThanProgress(ctx, db, cutoff, nil)
+}
+
+// PruneSessionsOlderThanProgress — вариант PruneSessionsOlderThan с callback
+// onSession(idx, total, id) перед удалением каждой сессии.
+func PruneSessionsOlderThanProgress(ctx context.Context, db *store.DB, cutoff time.Time, onSession func(idx, total int, id int64)) (int64, error) {
 	ids, err := FindPruneSessionIDsOlderThan(ctx, db, cutoff)
 	if err != nil {
 		return 0, err
 	}
 
-	if err := deleteSessionIDs(ctx, db, ids); err != nil {
+	if err := deleteSessionIDsProgress(ctx, db, ids, onSession); err != nil {
 		return 0, err
 	}
 	// VACUUM ANALYZE после массового удаления (ошибка не критична)

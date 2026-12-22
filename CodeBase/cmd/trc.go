@@ -167,7 +167,19 @@ func runTRCParse(cmd *cobra.Command, args []string) error {
 		return dbErr
 	}
 	defer closeDB(db)
-	result, err := trcsvc.ExecuteParse(ctx, db, args[0], trcsvc.ParseOptions{Name: trcSessionName})
+	var sink *trc.ProgressSink
+	var prog *lineProgress
+	if parseProgressEnabled(trcOutputJSON) {
+		sink = &trc.ProgressSink{}
+		prog = startLineProgress(100*time.Millisecond, func(frame string) string {
+			return trcParseLine(frame, args[0], sink.Snapshot())
+		})
+		defer prog.stop()
+	}
+	result, err := trcsvc.ExecuteParse(ctx, db, args[0], trcsvc.ParseOptions{Name: trcSessionName, Progress: sink})
+	if prog != nil {
+		prog.stop()
+	}
 	if err != nil {
 		return err
 	}
@@ -700,11 +712,24 @@ func runTRCDelete(cmd *cobra.Command, args []string) error {
 		return dbErr
 	}
 	defer closeDB(db)
+	var sink *trc.ProgressSink
+	var prog *lineProgress
+	if parseProgressEnabled(trcOutputJSON) {
+		sink = &trc.ProgressSink{}
+		prog = startLineProgress(100*time.Millisecond, func(frame string) string {
+			return trcDeleteLine(frame, sink.Snapshot())
+		})
+		defer prog.stop()
+	}
 	result, err := trcsvc.ExecuteDelete(ctx, db, trcsvc.DeleteParams{
 		SessionID: trcSessionID,
 		Name:      trcSessionName,
 		Hard:      trcDeleteHard,
+		Progress:  sink,
 	})
+	if prog != nil {
+		prog.stop()
+	}
 	if err != nil {
 		return err
 	}
@@ -756,7 +781,20 @@ func runTRCPrune(cmd *cobra.Command, args []string) error {
 		return dbErr
 	}
 	defer closeDB(db)
+	var sink *trc.ProgressSink
+	var prog *lineProgress
+	if parseProgressEnabled(trcOutputJSON) {
+		sink = &trc.ProgressSink{}
+		prog = startLineProgress(100*time.Millisecond, func(frame string) string {
+			return trcDeleteLine(frame, sink.Snapshot())
+		})
+		defer prog.stop()
+	}
+	params.Progress = sink
 	result, err := trcsvc.ExecutePrune(ctx, db, params)
+	if prog != nil {
+		prog.stop()
+	}
 	if err != nil {
 		return err
 	}

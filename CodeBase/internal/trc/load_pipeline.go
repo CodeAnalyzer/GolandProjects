@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+// countingReader определён в load_progress.go.
+
 // trcHeaderBufSize — размер стартового чтения файла для детекции формата
 // и разбора заголовка бинарного трейса.
 const trcHeaderBufSize = 65536
@@ -124,6 +126,9 @@ type loadPipeline struct {
 	batches     chan []TRCEvent
 	outcome     chan error
 	phases      *loadPhases
+	sink        *ProgressSink
+	cr          *countingReader // счётчик прочитанных байтов (nil — без прогресса)
+	parseStart  int64           // начало области событий (EventsOffset/0)
 	tracker     *IncrementalParentTracker
 	batch       []TRCEvent
 	totalEvents int
@@ -131,6 +136,10 @@ type loadPipeline struct {
 }
 
 func newLoadPipeline(ctx context.Context, phases *loadPhases) *loadPipeline {
+	return newLoadPipelineProgress(ctx, phases, nil)
+}
+
+func newLoadPipelineProgress(ctx context.Context, phases *loadPhases, sink *ProgressSink) *loadPipeline {
 	pipelineCtx, cancel := context.WithCancel(ctx)
 	return &loadPipeline{
 		ctx:     pipelineCtx,
@@ -138,9 +147,37 @@ func newLoadPipeline(ctx context.Context, phases *loadPhases) *loadPipeline {
 		batches: make(chan []TRCEvent, 2),
 		outcome: make(chan error, 1),
 		phases:  phases,
+		sink:    sink,
 		tracker: NewIncrementalParentTracker(),
 		batch:   make([]TRCEvent, 0, trcBatchSize),
 	}
+}
+
+// setPhase обновляет текущую фазу снимка прогресса (nil-sink — no-op).
+func (p *loadPipeline) setPhase(phase string) {
+	p.sink.Update(func(s *LoadProgress) { s.Phase = phase })
+}
+
+// updateProducerProgress обновляет продюсерскую часть снимка: фазу load,
+// прочитанные байты (абсолютная позиция) и число декодированных событий.
+func (p *loadPipeline) updateProducerProgress() {
+	if p.sink == nil {
+		return
+	}
+	bytesRead := int64(-1)
+	if p.cr != nil {
+		bytesRead = p.parseStart + p.cr.n
+	}
+	total := p.totalEvents
+	parseStart := p.parseStart
+	p.sink.Update(func(s *LoadProgress) {
+		s.Phase = "load"
+		s.ParseStart = parseStart
+		if bytesRead >= 0 {
+			s.BytesRead = bytesRead
+		}
+		s.EventsDecoded = total
+	})
 }
 
 // callback вызывается парсером на каждое событие (в горутине продюсера).
@@ -169,6 +206,9 @@ func (p *loadPipeline) callback(ev *TRCEvent) error {
 // завершает разбор, не оставляя продюсер висеть на канале. Проверка ctx
 // до select исключает победу отправки над Done, когда готовы оба.
 func (p *loadPipeline) emit() error {
+	// Обновление продюсера — до раннего выхода при пустом батче: финальный
+	// сброс после Finalize() тоже должен попасть в снимок прогресса.
+	p.updateProducerProgress()
 	if len(p.batch) == 0 {
 		return nil
 	}
@@ -213,6 +253,13 @@ func (p *loadPipeline) run(produce func(cb func(ev *TRCEvent) error) error, writ
 		if err := write(b); err != nil {
 			writeErr = err
 			p.cancel()
+		} else if p.sink != nil {
+			n := len(b)
+			p.sink.Update(func(s *LoadProgress) {
+				s.Phase = "load"
+				s.EventsWritten += n
+				s.BatchesWritten++
+			})
 		}
 	}
 	produceErr = <-p.outcome
@@ -223,8 +270,10 @@ func (p *loadPipeline) run(produce func(cb func(ev *TRCEvent) error) error, writ
 // вызывая cb на каждое событие (без накопления событий в памяти). Ошибки
 // заголовка и чтения возвращаются ошибкой; phases.beginParse фиксирует
 // границу фазы заголовка. Файл f читается только внутри этой функции —
-// вызывается в горутине продюсера.
-func parseWithCallback(f *os.File, path string, fmtDetected Format, headerBuf, chunk []byte, n int, cb func(ev *TRCEvent) error, phases *loadPhases) (*TraceHeader, error) {
+// вызывается в горутине продюсера. pipe несёт тайминги, sink прогресса и
+// счётчик прочитанных байтов (cr/parseStart).
+func parseWithCallback(f *os.File, path string, fmtDetected Format, headerBuf, chunk []byte, n int, cb func(ev *TRCEvent) error, pipe *loadPipeline) (*TraceHeader, error) {
+	phases := pipe.phases
 	switch fmtDetected {
 	case FormatXML:
 		// Перематываем в начало — parseXMLReaderCB читает с BOM. Разбор
@@ -233,8 +282,15 @@ func parseWithCallback(f *os.File, path string, fmtDetected Format, headerBuf, c
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return nil, fmt.Errorf("trc: seek %s: %w", path, err)
 		}
+		cr := &countingReader{r: f}
+		pipe.cr = cr
+		pipe.parseStart = 0
+		pipe.sink.Update(func(s *LoadProgress) {
+			s.Phase = "load"
+			s.ParseStart = 0
+		})
 		phases.beginParse(time.Now())
-		return parseXMLReaderCB(f, cb)
+		return parseXMLReaderCB(cr, cb)
 
 	case FormatXEL:
 		// XEL требует произвольного доступа — читаем весь файл в память.
@@ -246,10 +302,30 @@ func parseWithCallback(f *os.File, path string, fmtDetected Format, headerBuf, c
 			return nil, fmt.Errorf("trc: seek %s: %w", path, err)
 		}
 		phases.beginParse(time.Now())
-		data, rerr := io.ReadAll(f)
+		pipe.cr = nil
+		pipe.parseStart = 0
+		pipe.sink.Update(func(s *LoadProgress) {
+			s.Phase = "read"
+			s.ParseStart = 0
+			s.BytesRead = 0
+		})
+		var onRead func(int64)
+		if pipe.sink != nil {
+			onRead = func(read int64) {
+				pipe.sink.Update(func(s *LoadProgress) {
+					s.Phase = "read"
+					s.BytesRead = read
+				})
+			}
+		}
+		data, rerr := readAllProgress(f, onRead)
 		if rerr != nil {
 			return nil, fmt.Errorf("trc: read %s: %w", path, rerr)
 		}
+		pipe.sink.Update(func(s *LoadProgress) {
+			s.Phase = "load"
+			s.BytesRead = int64(len(data))
+		})
 		xelHdr, herr := parseXELHeader(data)
 		if herr != nil {
 			return nil, fmt.Errorf("trc: parse xel header %s: %w", path, herr)
@@ -288,7 +364,14 @@ func parseWithCallback(f *os.File, path string, fmtDetected Format, headerBuf, c
 		if _, err := f.Seek(int64(h.EventsOffset), io.SeekStart); err != nil {
 			return nil, fmt.Errorf("trc: seek %s: %w", path, err)
 		}
-		r := bufio.NewReaderSize(f, 1<<20)
+		cr := &countingReader{r: f}
+		pipe.cr = cr
+		pipe.parseStart = int64(h.EventsOffset)
+		pipe.sink.Update(func(s *LoadProgress) {
+			s.Phase = "load"
+			s.ParseStart = pipe.parseStart
+		})
+		r := bufio.NewReaderSize(cr, 1<<20)
 		phases.beginParse(time.Now())
 		if err := parseEventsStreamingCB(r, cb); err != nil {
 			return nil, err

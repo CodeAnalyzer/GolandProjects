@@ -53,6 +53,25 @@ func analyzeAfterLoad(ctx context.Context, db *store.DB) {
 // SaveSession сохраняет результат парсинга RTI-лога в БД.
 // Возвращает ID созданной сессии.
 func SaveSession(ctx context.Context, db *store.DB, result *RTIParseResult, filePath, sessionName string) (int64, error) {
+	return SaveSessionProgress(ctx, db, result, filePath, sessionName, nil)
+}
+
+// rtiSaveStageTotal — число стадий сохранения (6 таблиц данных); служебная
+// вставка rti_sessions выполняется до первой стадии и в нумерацию не входит.
+const rtiSaveStageTotal = 6
+
+// SaveSessionProgress — вариант SaveSession с обновлением sink прогресса
+// (nil допустим): фазы save по 6 таблицам данных и analyze перед ANALYZE.
+func SaveSessionProgress(ctx context.Context, db *store.DB, result *RTIParseResult, filePath, sessionName string, sink *ProgressSink) (int64, error) {
+	stage := func(name string, idx int) {
+		sink.Update(func(p *LoadProgress) {
+			p.Phase = "save"
+			p.SaveStage = name
+			p.SaveStageIndex = idx
+			p.SaveStageTotal = rtiSaveStageTotal
+		})
+	}
+
 	// 1. Создать rti_sessions запись
 	var sessionID int64
 	err := db.QueryRowContext(ctx,
@@ -67,36 +86,43 @@ func SaveSession(ctx context.Context, db *store.DB, result *RTIParseResult, file
 	}
 
 	// 2. Batch insert rti_calls
+	stage("rti_calls", 1)
 	callIDs, err := insertRTICalls(ctx, db, result.Calls, sessionID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to insert rti_calls: %w", err)
 	}
 
 	// 3. Batch insert rti_params
+	stage("rti_params", 2)
 	if err := insertRTIParams(ctx, db, result.Calls, callIDs); err != nil {
 		return 0, fmt.Errorf("failed to insert rti_params: %w", err)
 	}
 
 	// 4. Batch insert rti_checkpoints
+	stage("rti_checkpoints", 3)
 	if err := insertRTICheckpoints(ctx, db, result.Calls, callIDs); err != nil {
 		return 0, fmt.Errorf("failed to insert rti_checkpoints: %w", err)
 	}
 
 	// 5. Batch insert rti_blog_blocks
+	stage("rti_blog_blocks", 4)
 	if err := insertRTIBLogBlocks(ctx, db, result.Calls, callIDs, sessionID); err != nil {
 		return 0, fmt.Errorf("failed to insert rti_blog_blocks: %w", err)
 	}
 
 	// 6. Batch insert rti_blog_tables
+	stage("rti_blog_tables", 5)
 	if err := insertRTIBLogTables(ctx, db, result.Calls, callIDs, sessionID); err != nil {
 		return 0, fmt.Errorf("failed to insert rti_blog_tables: %w", err)
 	}
 
 	// 7. Batch insert rti_client_events
+	stage("rti_client_events", 6)
 	if _, err := insertRTIClientEvents(ctx, db, result.ClientEvents, sessionID, callIDs); err != nil {
 		return 0, fmt.Errorf("failed to insert rti_client_events: %w", err)
 	}
 
+	sink.Update(func(p *LoadProgress) { p.Phase = "analyze" })
 	analyzeAfterLoad(ctx, db)
 	return sessionID, nil
 }
@@ -793,7 +819,17 @@ func DeleteSessionIDs(ctx context.Context, db *store.DB, ids []int64) error {
 // deleteSessionIDs удаляет набор сессий, последовательно очищая дочерние
 // таблицы тем же порядком, что и DeleteSession.
 func deleteSessionIDs(ctx context.Context, db *store.DB, ids []int64) error {
-	for _, sessionID := range ids {
+	return deleteSessionIDsProgress(ctx, db, ids, nil)
+}
+
+// deleteSessionIDsProgress — deleteSessionIDs с callback onSession перед
+// удалением каждой сессии (idx 1..total); onSession может быть nil.
+func deleteSessionIDsProgress(ctx context.Context, db *store.DB, ids []int64, onSession func(idx, total int, id int64)) error {
+	total := len(ids)
+	for i, sessionID := range ids {
+		if onSession != nil {
+			onSession(i+1, total, sessionID)
+		}
 		if err := deleteSessionData(ctx, db, sessionID); err != nil {
 			return err
 		}
@@ -914,6 +950,14 @@ func deleteSessionData(ctx context.Context, db *store.DB, sessionID int64) error
 // помеченные как удаляемые добираются независимо от окна (не занимают
 // слоты keep_last).
 func PruneSessions(ctx context.Context, db *store.DB, keepLast int) (int64, error) {
+	return PruneSessionsProgress(ctx, db, keepLast, nil)
+}
+
+// PruneSessionsProgress — вариант PruneSessions с callback onSession(idx,
+// total, id), вызываемым перед удалением каждой сессии (idx 1..total).
+// При keepLast=0 (TRUNCATE) callback не вызывается. VACUUM ANALYZE остаётся
+// внутри store; путь prune единый для CLI и MCP.
+func PruneSessionsProgress(ctx context.Context, db *store.DB, keepLast int, onSession func(idx, total int, id int64)) (int64, error) {
 	if keepLast == 0 {
 		var count int64
 		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM rti_sessions`).Scan(&count); err != nil {
@@ -932,7 +976,7 @@ func PruneSessions(ctx context.Context, db *store.DB, keepLast int) (int64, erro
 		return 0, err
 	}
 
-	if err := deleteSessionIDs(ctx, db, ids); err != nil {
+	if err := deleteSessionIDsProgress(ctx, db, ids, onSession); err != nil {
 		return 0, err
 	}
 	// VACUUM ANALYZE после массового удаления (ошибка не критична)
@@ -971,12 +1015,18 @@ func FindPruneSessionIDs(ctx context.Context, db *store.DB, keepLast int) ([]int
 // PruneSessionsOlderThan удаляет сессии с parsed_at < cutoff, а также все
 // помеченные как удаляемые (deleting_since) независимо от cutoff.
 func PruneSessionsOlderThan(ctx context.Context, db *store.DB, cutoff time.Time) (int64, error) {
+	return PruneSessionsOlderThanProgress(ctx, db, cutoff, nil)
+}
+
+// PruneSessionsOlderThanProgress — вариант PruneSessionsOlderThan с callback
+// onSession(idx, total, id) перед удалением каждой сессии.
+func PruneSessionsOlderThanProgress(ctx context.Context, db *store.DB, cutoff time.Time, onSession func(idx, total int, id int64)) (int64, error) {
 	ids, err := FindPruneSessionIDsOlderThan(ctx, db, cutoff)
 	if err != nil {
 		return 0, err
 	}
 
-	if err := deleteSessionIDs(ctx, db, ids); err != nil {
+	if err := deleteSessionIDsProgress(ctx, db, ids, onSession); err != nil {
 		return 0, err
 	}
 	// VACUUM ANALYZE после массового удаления (ошибка не критична)

@@ -35,11 +35,28 @@ const maxEventSize = 16 * 1024 * 1024
 // ParseHeader (из буфера) + ParseEventsStreaming (из bufio.Reader).
 // Использует streaming для всего файла — не загружает его целиком в память.
 func ParseFile(path string) (*TRCParseResult, error) {
+	return ParseFileProgress(path, nil)
+}
+
+// offlineProgressStep — частота обновлений снимка прогресса в offline-разборе
+// (не на каждом событии, чтобы не платить за мьютекс в горячем цикле).
+const offlineProgressStep = 1024
+
+// ParseFileProgress — вариант ParseFile с заполнением sink прогресса (nil
+// допустим): фазы hash (в сервисе), load/read (в зависимости от формата),
+// prepare (enrichment и расчёт родительских связей). Результат идентичен
+// ParseFile.
+func ParseFileProgress(path string, sink *ProgressSink) (*TRCParseResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("trc: open %s: %w", path, err)
 	}
 	defer f.Close()
+
+	if fi, serr := os.Stat(path); serr == nil && fi.Size() > 0 {
+		size := fi.Size()
+		sink.Update(func(p *LoadProgress) { p.FileSize = size })
+	}
 
 	// Читаем первый буфер для детекции формата и парсинга заголовка.
 	// Заголовок .trc (provider name, server name, schema table) обычно
@@ -53,6 +70,55 @@ func ParseFile(path string) (*TRCParseResult, error) {
 	}
 	headerBuf = append(headerBuf, chunk[:n]...)
 
+	// recordEvent копит события и периодически обновляет снимок прогресса.
+	var events []TRCEvent
+	recordEvent := func(cr *countingReader, parseStart int64) func(ev *TRCEvent) error {
+		return func(ev *TRCEvent) error {
+			events = append(events, *ev)
+			if sink != nil && len(events)%offlineProgressStep == 0 {
+				read := int64(0)
+				if cr != nil {
+					read = parseStart + cr.n
+				}
+				decoded := len(events)
+				sink.Update(func(p *LoadProgress) {
+					p.Phase = "load"
+					p.ParseStart = parseStart
+					if cr != nil {
+						p.BytesRead = read
+					}
+					p.EventsDecoded = decoded
+					p.EventsWritten = decoded
+				})
+			}
+			return nil
+		}
+	}
+	// finish завершает offline-разбор: обновляет снимок фазы prepare,
+	// при необходимости обогащает события и считает родительские связи.
+	// XML-ветка обогащает события по одному в parseXMLReaderCB, поэтому
+	// повторный enrichEventsParallel ей не нужен.
+	finish := func(cr *countingReader, parseStart int64, readOverride int64, enrich bool) {
+		read := readOverride
+		if cr != nil {
+			read = parseStart + cr.n
+		}
+		total := len(events)
+		sink.Update(func(p *LoadProgress) {
+			p.Phase = "prepare"
+			p.ParseStart = parseStart
+			if cr != nil || readOverride > 0 {
+				p.BytesRead = read
+			}
+			p.EventsDecoded = total
+			p.EventsWritten = total
+		})
+		if enrich {
+			enrichEventsParallel(events)
+		}
+		ComputeParentIDs(events)
+	}
+
 	switch DetectFormat(headerBuf) {
 	case FormatXML:
 		// XML: перематываем файл в начало и используем xml.NewDecoder
@@ -60,24 +126,59 @@ func ParseFile(path string) (*TRCParseResult, error) {
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return nil, fmt.Errorf("trc: seek %s: %w", path, err)
 		}
-		result, err := ParseXMLReader(f)
+		cr := &countingReader{r: f}
+		sink.Update(func(p *LoadProgress) {
+			p.Phase = "load"
+			p.ParseStart = 0
+		})
+		h, err := parseXMLReaderCB(cr, recordEvent(cr, 0))
 		if err != nil {
 			return nil, fmt.Errorf("trc: parse xml %s: %w", path, err)
 		}
-		return result, nil
+		finish(cr, 0, 0, false)
+		return &TRCParseResult{Header: h, Events: events, SourceFormat: "trc_xml"}, nil
+
 	case FormatXEL:
 		// .xel (Extended Events): требует произвольного доступа к байтам
-		// (dictionary-блок, TLV, маркеры) — ParseXELReader читает весь файл
-		// в память (см. её комментарий), поэтому перематывать не нужно, но
-		// используем именно её, а не headerBuf, чтобы разобрать файл целиком.
+		// (dictionary-блок, TLV, маркеры) — читаем весь файл в память.
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return nil, fmt.Errorf("trc: seek %s: %w", path, err)
 		}
-		result, err := ParseXELReader(f)
-		if err != nil {
+		sink.Update(func(p *LoadProgress) {
+			p.Phase = "read"
+			p.ParseStart = 0
+			p.BytesRead = 0
+		})
+		var onRead func(int64)
+		if sink != nil {
+			onRead = func(read int64) {
+				sink.Update(func(p *LoadProgress) {
+					p.Phase = "read"
+					p.BytesRead = read
+				})
+			}
+		}
+		data, rerr := readAllProgress(f, onRead)
+		if rerr != nil {
+			return nil, fmt.Errorf("trc: parse xel %s: %w", path, rerr)
+		}
+		sink.Update(func(p *LoadProgress) {
+			p.Phase = "load"
+			p.BytesRead = int64(len(data))
+		})
+		xelHdr, herr := parseXELHeader(data)
+		if herr != nil {
+			return nil, fmt.Errorf("trc: parse xel %s: %w", path, herr)
+		}
+		if err := parseXELCB(data, xelHdr, recordEvent(nil, 0)); err != nil {
 			return nil, fmt.Errorf("trc: parse xel %s: %w", path, err)
 		}
-		return result, nil
+		finish(nil, 0, int64(len(data)), true)
+		return &TRCParseResult{
+			Header:       &TraceHeader{EventClasses: map[int]*EventClassSchema{}},
+			Events:       events,
+			SourceFormat: "xel",
+		}, nil
 	}
 
 	// Бинарный .trc: парсим заголовок из буфера.
@@ -113,11 +214,17 @@ func ParseFile(path string) (*TRCParseResult, error) {
 	if _, err := f.Seek(int64(h.EventsOffset), io.SeekStart); err != nil {
 		return nil, fmt.Errorf("trc: seek %s: %w", path, err)
 	}
-	r := bufio.NewReaderSize(f, 1<<20) // 1MB buffer
-	events, err := ParseEventsStreaming(r, h)
-	if err != nil {
+	parseStart := int64(h.EventsOffset)
+	cr := &countingReader{r: f}
+	sink.Update(func(p *LoadProgress) {
+		p.Phase = "load"
+		p.ParseStart = parseStart
+	})
+	r := bufio.NewReaderSize(cr, 1<<20) // 1MB buffer
+	if err := parseEventsStreamingCB(r, recordEvent(cr, parseStart)); err != nil {
 		return nil, fmt.Errorf("trc: parse events %s: %w", path, err)
 	}
+	finish(cr, parseStart, 0, true)
 	return &TRCParseResult{Header: h, Events: events, SourceFormat: "trc_binary"}, nil
 }
 

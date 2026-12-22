@@ -35,6 +35,12 @@ import (
 //
 // Возвращает ID созданной сессии и общее количество событий.
 func ParseFileToDB(ctx context.Context, path, sessionName string, db *store.DB) (sessionID int64, totalEvents int, err error) {
+	return ParseFileToDBProgress(ctx, path, sessionName, db, nil)
+}
+
+// ParseFileToDBProgress — вариант ParseFileToDB с sink прогресса (nil допустим):
+// фазы hash/load/analyze обновляются в ходе загрузки.
+func ParseFileToDBProgress(ctx context.Context, path, sessionName string, db *store.DB, sink *ProgressSink) (sessionID int64, totalEvents int, err error) {
 	t0 := time.Now()
 	f, err := os.Open(path)
 	if err != nil {
@@ -86,6 +92,9 @@ func ParseFileToDB(ctx context.Context, path, sessionName string, db *store.DB) 
 	if statErr == nil {
 		fileSize = fi.Size()
 	}
+	if fileSize > 0 {
+		sink.Update(func(p *LoadProgress) { p.FileSize = fileSize })
+	}
 
 	// Создаём сессию с placeholder-значениями (total_events=0, пустой
 	// заголовок). После парсинга обновим real header + total_events.
@@ -114,10 +123,10 @@ func ParseFileToDB(ctx context.Context, path, sessionName string, db *store.DB) 
 	// момент callback'а. Заголовок и totalEvents пишет продюсер; читаются
 	// они после завершения run.
 	phases := &loadPhases{started: t0}
-	pipe := newLoadPipeline(ctx, phases)
+	pipe := newLoadPipelineProgress(ctx, phases, sink)
 	var h *TraceHeader
 	produce := func(cb func(ev *TRCEvent) error) error {
-		header, err := parseWithCallback(f, path, fmtDetected, headerBuf, chunk, n, cb, phases)
+		header, err := parseWithCallback(f, path, fmtDetected, headerBuf, chunk, n, cb, pipe)
 		h = header
 		return err
 	}
@@ -170,6 +179,7 @@ func ParseFileToDB(ctx context.Context, path, sessionName string, db *store.DB) 
 		return sessionID, totalEvents, fmt.Errorf("failed to update trc_sessions: %w", err)
 	}
 
+	sink.Update(func(p *LoadProgress) { p.Phase = "analyze" })
 	analyzeAfterLoad(ctx, db)
 	return sessionID, totalEvents, nil
 }
