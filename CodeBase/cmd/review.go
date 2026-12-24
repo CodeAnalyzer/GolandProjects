@@ -371,7 +371,7 @@ func (p *reviewBatchProgress) stop() {
 func init() {
 	reviewCmd.Flags().BoolVar(&reviewOutputJSON, "json", false, "output as JSON")
 	reviewCmd.Flags().StringVar(&reviewRulesRaw, "rules", "", "comma-separated rules ("+review.RuleListString()+")")
-	reviewCmd.Flags().IntVar(&reviewMinSeverity, "min-severity", review.SeverityFineCode, "minimum severity to output")
+	reviewCmd.Flags().IntVar(&reviewMinSeverity, "min-severity", review.SeverityFineCode, "top severity threshold to output: findings with severity <= N (<=0 or omitted = 3, fine code; 1 = deploy stoppers only)")
 	reviewCmd.Flags().StringVar(&reviewFilesRaw, "files", "", "path to a file with SQL file paths (one per line) for batch review")
 	reviewCmd.PersistentFlags().Int64Var(&analysisDsInfoID, "dsinfo", 0, "dsinfo profile id for foreign product branch resolution (0 = env/active chain)")
 	rootCmd.AddCommand(reviewCmd)

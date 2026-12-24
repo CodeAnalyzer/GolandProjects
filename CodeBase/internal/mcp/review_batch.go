@@ -10,13 +10,41 @@ import (
 	"github.com/codebase/internal/reviewsvc"
 )
 
+// minSeverityParamDescription — описание параметра min_severity в input-схемах
+// MCP-инструментов review. Параметр является верхним порогом severity
+// (finding.Severity <= N), а не нижним: чем меньше значение, тем строже фильтр.
+const minSeverityParamDescription = "Top severity threshold to output: findings with severity <= N are returned (<=0 or omitted = 3, fine code; 1 = deploy stoppers only)"
+
+// buildReviewSQLOptions извлекает и нормализует опции codebase_review_sql через
+// общий reviewsvc.BuildOptions (как CLI и batch). Второе возвращаемое значение
+// BuildOptions (rawRules для meta) одиночному ответу не нужно и игнорируется.
+func buildReviewSQLOptions(args map[string]interface{}) (review.Options, error) {
+	rulesRaw, err := optionalStringSlice(args, "rules")
+	if err != nil {
+		return review.Options{}, err
+	}
+	minSeverity, err := optionalInt(args, "min_severity")
+	if err != nil {
+		return review.Options{}, err
+	}
+	dsinfoID, err := optionalInt(args, "dsinfo_id")
+	if err != nil {
+		return review.Options{}, err
+	}
+	opts, _, err := reviewsvc.BuildOptions(rulesRaw, minSeverity, int64(dsinfoID))
+	if err != nil {
+		return review.Options{}, err
+	}
+	return opts, nil
+}
+
 // reviewBatchSchema — input-схема codebase_review_sql_batch.
 func reviewBatchSchema() map[string]interface{} {
 	s := objectSchema(map[string]interface{}{
 		"files":        stringProp("Full path to the file list: UTF-8, one SQL file path (.sql or .h) per line; empty lines and # comments ignored; paired quotes trimmed; duplicates collapsed"),
 		"output_path":  stringProp("Full path of the output JSON file (batch envelope); existing file is overwritten; parent directory must exist"),
 		"rules":        stringSliceProp("Optional rule ids: " + review.RuleListString()),
-		"min_severity": intProp("Minimum severity to output (<=0 or omitted = 3, fine code)"),
+		"min_severity": intProp(minSeverityParamDescription),
 		"dsinfo_id":    intProp("Optional dsinfo profile id for foreign product branch resolution (0 = env/active chain)"),
 	})
 	s["required"] = []string{"files", "output_path"}

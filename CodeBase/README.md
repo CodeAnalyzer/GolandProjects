@@ -1345,7 +1345,7 @@ codebase review --files list.txt --json
 
 Опции:
 - `--rules` — список проверяемых правил (по умолчанию все правила каталога)
-- `--min-severity` — минимальный уровень серьезности (1=deploy stopper, 3=fine code)
+- `--min-severity` — верхний порог severity: выводятся findings с `severity <= N` (`<=0` или отсутствие → 3 — все уровни; `1` — только deploy stoppers; `2` — deploy stoppers + PostgreReq)
 - `--json` — вывод в формате JSON
 - `--files <list-file>` — пакетный режим: путь к файлу-списку SQL-файлов (один путь на строку, UTF-8) вместо позиционного аргумента; подробности ниже
 
@@ -1505,7 +1505,7 @@ profile=<name> tool=<name> args=<аргументы> duration=<d> duration_ms=<m
 - `codebase_health` — проверка готовности БД и индекса
 - `codebase_stats` — статистика индекса
 - `codebase_query_*` для всех query-подкоманд CLI (включая spec-запросы); инструменты, выбирающие копию сущности, принимают `dsinfo_id`
-- `codebase_review_sql` — статический анализ SQL-файла (review rules); один файл за вызов
+- `codebase_review_sql` — статический анализ SQL-файла (review rules); один файл за вызов; необязательный `min_severity` — верхний порог severity (`severity <= N`; `<=0` или отсутствие → 3, все уровни; `1` — только deploy stoppers), нормализация идентична CLI `review` и batch-инструменту
 - `codebase_review_sql_batch` — пакетный review по файлу-списку: параметр `files` (путь к списку, формат идентичен CLI `--files`), результат — полный batch-конверт в файле `output_path` (обязательный; UTF-8, pretty, перезапись; родительский каталог обязан существовать); инлайн-ответ малый — только счётчики и агрегаты (`total`, `succeeded`, `failed`, `findings`, `by_rule`, `by_severity`, `output_file`), findings в ответе отсутствуют (читаются из output-файла), пагинация не применяется; ошибки отдельных файлов — данные (`failed`, `success=false` в файле), а не tool-error; tool-error — только операционные сбои (нет/пуст список, не записался output, таймаут, БД); параметры `rules`/`min_severity`/`dsinfo_id` — семантика `codebase_review_sql`; таймаут вызова — `review_timeout_sec × N` (N — файлов списка), для корпусов на тысячи файлов рекомендуется CLI `review --files`
 - `codebase_read_more` — пагинация MCP-ответов
 - `dsinfo_*` — управление профилями DiasoftSystemInfo (см. таблицу ниже)
