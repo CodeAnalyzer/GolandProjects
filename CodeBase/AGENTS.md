@@ -57,7 +57,7 @@ post-processing → spec-профили → LSA.
 
 ### Точки входа
 
-- `main.go` → `cmd.Execute()` (`cmd/root.go`); версия `0.9.7`, build `1884`.
+- `main.go` → `cmd.Execute()` (`cmd/root.go`); версия `0.9.7`, build `1892`.
 - CLI-команды: `init`, `update`, `query`, `stats`, `health`, `review`, `rti`,
   `trc`, `dsinfo`, `mcp`.
 - MCP: `cmd/mcp.go` → `mcp.RunStdio(version, profile, logger)` — JSON-RPC over

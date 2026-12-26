@@ -2585,6 +2585,15 @@ func (r *Runner) checkDatatype(ctx context.Context, parsed *sqlparser.ParseResul
 	return findings, nil
 }
 
+// checkDatatypeExecParams — проверка соответствия типов аргументов и параметров
+// exec-вызовов (правило datatype). Направление потока данных учитывается:
+// для output-аргументов (маркер output в вызове или параметр out/inout из
+// индекса) проверяется поток param -> переменная, для input — переменная ->
+// параметр. Для input-аргументов-переменных применяется файловый провенанс с
+// отнесением писателей к области процедуры вызова: если все точки записи
+// переменной в этой области совместимы с типом параметра без потери точности,
+// finding подавляется; сбор точек записи выполняется лениво, при первой
+// проверке.
 func (r *Runner) checkDatatypeExecParams(ctx context.Context, parsed *sqlparser.ParseResult, file *indexedFile) ([]Finding, error) {
 	findings := make([]Finding, 0)
 	seen := make(map[string]struct{})
@@ -2602,9 +2611,26 @@ func (r *Runner) checkDatatypeExecParams(ctx context.Context, parsed *sqlparser.
 	variableTypes := collectVariableTypes(parsed, string(content))
 	r.enrichVariableTypesFromAPI(ctx, variableTypes, parsed, string(content))
 
+	// Провенанс аргументов: точки записи переменных собираются лениво — при
+	// первой фактической проверке input-аргумента-переменной (файлы без
+	// exec-вызовов и без таких аргументов не платят за построчный проход).
+	// Мемо-карта параметров общая для провенанса и основного цикла —
+	// cachedLookupProcedureParams при промахе не кэширует результат, и без
+	// мемо при procParamsCache == nil, db != nil запросы к БД дублировались бы.
+	paramMemo := make(map[string][]model.SQLParam)
+	var writeSites *variableWriteSites
+	writeSitesCollected := false
+	getWriteSites := func() *variableWriteSites {
+		if !writeSitesCollected {
+			writeSites = r.collectVariableWriteSites(ctx, parsed, string(content), variableTypes, paramMemo)
+			writeSitesCollected = true
+		}
+		return writeSites
+	}
+
 	calls := dedupeProcedureCalls(parsed.Calls)
 	for _, call := range calls {
-		params := r.cachedLookupProcedureParams(ctx, call.Name)
+		params := r.lookupProcedureParamsMemo(ctx, paramMemo, call.Name)
 		if len(params) == 0 {
 			continue
 		}
@@ -2660,22 +2686,59 @@ func (r *Runner) checkDatatypeExecParams(ctx context.Context, parsed *sqlparser.
 				}
 			}
 
-			kind, loss := hasPrecisionLoss(argType, paramType)
+			// Направление потока данных: output-аргумент (маркер output в вызове
+			// или параметр out/inout из индекса) получает значение из процедуры —
+			// поток param -> переменная; input — переменная -> параметр.
+			// Из индекса фактически приходит только in/out (sql_parser.go),
+			// поэтому основной сигнал — arg.IsOutput.
+			paramDirection := strings.ToLower(strings.TrimSpace(param.Direction))
+			isOutputArg := arg.IsOutput || paramDirection == "out" || paramDirection == "inout"
+
+			// Провенанс input-аргументов-переменных: если все точки записи
+			// переменной в области процедуры вызова типизированы и совместимы
+			// с параметром без потери точности, сужение по декларированному
+			// типу безопасно. Для output-аргументов и литеральных аргументов
+			// провенанс не применяется.
+			if !isOutputArg && arg.VarName != "" {
+				writers := getWriteSites().writersForLine(arg.VarName, call.Line)
+				if writeSitesCompatibleWithParam(writers, paramType) {
+					continue
+				}
+			}
+
+			var sourceType, targetType string
+			if isOutputArg {
+				sourceType, targetType = paramType, normalizeDataType(argType)
+			} else {
+				sourceType, targetType = normalizeDataType(argType), paramType
+			}
+			kind, loss := hasPrecisionLoss(sourceType, targetType)
 			if !loss {
 				continue
 			}
 
-			key := fmt.Sprintf("%d|%s|%s|%s", call.Line, normalizeIdentifier(param.Name), normalizeDataType(argType), normalizeDataType(paramType))
+			key := fmt.Sprintf("%d|%s|%s|%s", call.Line, normalizeIdentifier(param.Name), sourceType, targetType)
 			if _, exists := seen[key]; exists {
 				continue
 			}
 			seen[key] = struct{}{}
 
+			// Формулировка отражает фактическое направление потока: для output —
+			// получение из параметра, для input — передача в параметр; обе стороны
+			// печатаются в нормализованном виде.
 			var message string
-			if kind == "incompatible" {
-				message = fmt.Sprintf("Несовместимые типы при передаче в параметр @%s: %s -> %s", param.Name, argType, paramType)
+			if isOutputArg {
+				if kind == "incompatible" {
+					message = fmt.Sprintf("Несовместимые типы при получении из параметра @%s: %s -> %s", param.Name, sourceType, targetType)
+				} else {
+					message = fmt.Sprintf("Потеря точности при получении из параметра @%s: %s -> %s", param.Name, sourceType, targetType)
+				}
 			} else {
-				message = fmt.Sprintf("Потеря точности при передаче в параметр @%s: %s -> %s", param.Name, argType, paramType)
+				if kind == "incompatible" {
+					message = fmt.Sprintf("Несовместимые типы при передаче в параметр @%s: %s -> %s", param.Name, sourceType, targetType)
+				} else {
+					message = fmt.Sprintf("Потеря точности при передаче в параметр @%s: %s -> %s", param.Name, sourceType, targetType)
+				}
 			}
 
 			findings = append(findings, Finding{

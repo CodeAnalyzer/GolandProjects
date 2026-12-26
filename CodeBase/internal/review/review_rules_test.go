@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -8111,6 +8113,15 @@ func TestHasPrecisionLoss(t *testing.T) {
 		{name: "incompatible varchar to int", source: "varchar", target: "int", wantKind: "incompatible", wantOk: true},
 		{name: "incompatible float to varchar", source: "float", target: "varchar", wantKind: "incompatible", wantOk: true},
 		{name: "incompatible datetime to int", source: "datetime", target: "int", wantKind: "incompatible", wantOk: true},
+		// Числовые DS-псевдонимы с известной точностью — сравнение по precision/scale
+		// до группировки (precision-first), а не по семантическим группам typeGroup.
+		{name: "dsidentifier to dsint_key narrowing", source: "DSIDENTIFIER", target: "DSINT_KEY", wantKind: "loss", wantOk: true},
+		{name: "dsint_key to dsidentifier widening", source: "DSINT_KEY", target: "DSIDENTIFIER", wantKind: "", wantOk: false},
+		{name: "dsidentifier to int narrowing", source: "DSIDENTIFIER", target: "int", wantKind: "loss", wantOk: true},
+		{name: "dsbigint to dsidentifier narrowing", source: "DSBIGINT", target: "DSIDENTIFIER", wantKind: "loss", wantOk: true},
+		{name: "dsidentifier19 to dsbigint same precision", source: "DSIDENTIFIER19", target: "DSBIGINT", wantKind: "", wantOk: false},
+		{name: "incompatible varchar to dsint_key", source: "varchar", target: "DSINT_KEY", wantKind: "incompatible", wantOk: true},
+		{name: "incompatible dsmoney to dsint_key", source: "DSMONEY", target: "DSINT_KEY", wantKind: "incompatible", wantOk: true},
 		{name: "empty source", source: "", target: "int", wantKind: "", wantOk: false},
 		{name: "empty target", source: "int", target: "", wantKind: "", wantOk: false},
 	}
@@ -8174,6 +8185,483 @@ func TestCheckDatatypeExecParams_NoDB_NoPanic(t *testing.T) {
 	}
 	if len(findings) != 0 {
 		t.Fatalf("expected 0 findings without DB, got %d", len(findings))
+	}
+}
+
+// ============================================================================
+// Тесты провенанса exec-параметров (datatype-exec-params-fp-fixes)
+// ============================================================================
+
+// newExecProvRunner собирает Runner с tmp-файлом, exec-контекстом и
+// предзаполненным procParamsCache (seam без БД).
+func newExecProvRunner(t *testing.T, content string, procParams map[string][]model.SQLParam) (*Runner, *sqlparser.ParseResult, *indexedFile) {
+	t.Helper()
+	file := newRuleTestFile(t, content)
+	runner := NewRunner(nil)
+	runner.exec = newRuleTestExec(file.Path, content)
+	if procParams != nil {
+		runner.procParamsCache = procParams
+	}
+	parsed, err := runner.parser.ParseContent(content)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	return runner, parsed, file
+}
+
+// Тест хелпера сбора точек записи: все формы записи и маркеры типов писателей.
+func TestCollectVariableWriteSites_Forms(t *testing.T) {
+	tests := []struct {
+		name       string
+		content    string
+		procParams map[string][]model.SQLParam
+		colTypes   map[string]string
+		varName    string
+		want       []string
+	}{
+		{
+			name:    "out-param writer (FA case)",
+			content: "exec Cons_Get_ProtocolNumber @ProtocolNumber = @ProtocolNumber out",
+			procParams: map[string][]model.SQLParam{
+				"cons_get_protocolnumber": {{Name: "ProtocolNumber", Type: "DSINT_KEY", Direction: "out"}},
+			},
+			varName: "protocolnumber",
+			want:    []string{"dsint_key"},
+		},
+		{
+			name:    "set and select writers (proc-wrapped: blank lines split fragments)",
+			content: "DCL_PROC_BEGIN(pProv)\nas\n  declare @x DSIDENTIFIER\n  declare @y DSINT_KEY\n\n  set @x = @y\n\n  select @x = @y\n__END_PROCEDURE__(pProv)",
+			varName: "x",
+			want:    []string{"dsint_key", "dsint_key"},
+		},
+		{
+			name:    "declare initializer null",
+			content: "declare @x DSIDENTIFIER = null",
+			varName: "x",
+			want:    []string{"null"},
+		},
+		{
+			name:    "declare initializer literal",
+			content: "declare @x DSIDENTIFIER = 5",
+			varName: "x",
+			want:    []string{"lit:5"},
+		},
+		{
+			name:    "declare initializer expression from variable",
+			content: "declare @y DSINT_KEY\ndeclare @x DSIDENTIFIER = @y",
+			varName: "x",
+			want:    []string{"dsint_key"},
+		},
+		{
+			name:    "unresolved RHS writer",
+			content: "declare @x DSIDENTIFIER = UnknownColumn",
+			varName: "x",
+			want:    []string{""},
+		},
+		{
+			name:    "fetch into writer unresolved without DB (proc-wrapped)",
+			content: "DCL_PROC_BEGIN(pProv)\nas\n  declare @x DSIDENTIFIER\n  declare c cursor for select WideCol from tWide\n\n  fetch next from c into @x\n__END_PROCEDURE__(pProv)",
+			varName: "x",
+			want:    []string{""},
+		},
+		{
+			name:    "update set var writer (proc-wrapped)",
+			content: "DCL_PROC_BEGIN(pProv)\nas\n  declare @x DSIDENTIFIER\n  declare @y DSINT_KEY\n\n  update tWide set @x = @y where id = 1\n__END_PROCEDURE__(pProv)",
+			varName: "x",
+			want:    []string{"dsint_key"},
+		},
+		{
+			name:    "proc input param initial writer",
+			content: "DCL_PROC_BEGIN(pTest)\n@X DSIDENTIFIER\nas\n  select 1\n__END_PROCEDURE__(pTest)",
+			varName: "x",
+			want:    []string{"dsidentifier"},
+		},
+		{
+			name:    "exec return value writer",
+			content: "exec @RetVal = SomeProc",
+			varName: "retval",
+			want:    []string{"int"},
+		},
+		{
+			name:    "no writers",
+			content: "select 1",
+			varName: "x",
+			want:    nil,
+		},
+		{
+			name:    "fetch with unknown cursor -> unresolved writer",
+			content: "DCL_PROC_BEGIN(pProv)\nas\n  declare @x DSIDENTIFIER\n\n  fetch next from cUnknown into @x\n__END_PROCEDURE__(pProv)",
+			varName: "x",
+			want:    []string{""},
+		},
+		{
+			name:     "fetch extra variable without expression -> unresolved writer",
+			content:  "DCL_PROC_BEGIN(pProv)\nas\n  declare @main DSIDENTIFIER\n  declare @extra DSIDENTIFIER\n  declare c cursor for select WideCol from tWide\n\n  fetch next from c into @main, @extra\n__END_PROCEDURE__(pProv)",
+			colTypes: map[string]string{"twide|widecol": "DSIDENTIFIER"},
+			varName:  "extra",
+			want:     []string{""},
+		},
+		{
+			name:     "fetch typed main variable (typed path)",
+			content:  "DCL_PROC_BEGIN(pProv)\nas\n  declare @x DSIDENTIFIER\n  declare c cursor for select WideCol from tWide\n\n  fetch next from c into @x\n__END_PROCEDURE__(pProv)",
+			colTypes: map[string]string{"twide|widecol": "DSIDENTIFIER"},
+			varName:  "x",
+			want:     []string{"dsidentifier"},
+		},
+		{
+			name:    "set compound assignment writer",
+			content: "DCL_PROC_BEGIN(pProv)\nas\n  declare @x DSINT_KEY\n  declare @y DSINT_KEY\n\n  set @x += @y\n__END_PROCEDURE__(pProv)",
+			varName: "x",
+			want:    []string{"dsint_key"},
+		},
+		{
+			name:    "set inside block comment is not a writer",
+			content: "DCL_PROC_BEGIN(pProv)\nas\n  declare @x DSIDENTIFIER\n\n  /* commented out\n  set @x = 1\n  */\n__END_PROCEDURE__(pProv)",
+			varName: "x",
+			want:    nil,
+		},
+		{
+			name:    "declare initializer with '=' on next line",
+			content: "DCL_PROC_BEGIN(pProv)\nas\n  declare @y DSINT_KEY\n  declare @x DSIDENTIFIER\n    = @y\n__END_PROCEDURE__(pProv)",
+			varName: "x",
+			want:    []string{"dsint_key"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, parsed, _ := newExecProvRunner(t, tc.content, tc.procParams)
+			for k, v := range tc.colTypes {
+				runner.colTypeCache[k] = v
+			}
+			variableTypes := collectVariableTypes(parsed, tc.content)
+			sites := runner.collectVariableWriteSites(context.Background(), parsed, tc.content, variableTypes, map[string][]model.SQLParam{})
+			var got []string
+			for _, e := range sites.sites[tc.varName] {
+				got = append(got, e.wt)
+			}
+			sort.Strings(got)
+			want := append([]string(nil), tc.want...)
+			sort.Strings(want)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("writeSites[%q] = %v, want %v", tc.varName, got, want)
+			}
+		})
+	}
+}
+
+// Тест совместимости множества писателей с параметром (логика подавления).
+func TestWriteSitesCompatibleWithParam(t *testing.T) {
+	cases := []struct {
+		name      string
+		writers   []string
+		paramType string
+		want      bool
+	}{
+		{name: "empty writers", writers: nil, paramType: "dsint_key", want: false},
+		{name: "null writer compatible", writers: []string{"null"}, paramType: "dsint_key", want: true},
+		{name: "unresolved writer blocks", writers: []string{"dsint_key", ""}, paramType: "dsint_key", want: false},
+		{name: "numeric widening compatible", writers: []string{"dsint_key"}, paramType: "dsidentifier", want: true},
+		{name: "numeric narrowing blocks", writers: []string{"dsidentifier"}, paramType: "dsint_key", want: false},
+		{name: "literal in range compatible", writers: []string{"lit:5"}, paramType: "dsint_key", want: true},
+		{name: "literal out of range blocks", writers: []string{"lit:99999999999"}, paramType: "dsint_key", want: false},
+		{name: "string literal fits", writers: []string{"lit:'abc'"}, paramType: "varchar(20)", want: true},
+		{name: "string literal too long blocks", writers: []string{"lit:'abcdefghij'"}, paramType: "varchar(5)", want: false},
+		{name: "varchar writer fits", writers: []string{"varchar(10)"}, paramType: "varchar(20)", want: true},
+		{name: "string literal incompatible family blocks (B1)", writers: []string{"lit:'abc'"}, paramType: "dsint_key", want: false},
+		{name: "numeric literal does not block string param (N2)", writers: []string{"lit:5"}, paramType: "varchar(20)", want: true},
+		{name: "empty string literal fits short param", writers: []string{"lit:''"}, paramType: "varchar(5)", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := writeSitesCompatibleWithParam(tc.writers, tc.paramType); got != tc.want {
+				t.Fatalf("writeSitesCompatibleWithParam(%v, %q) = %v, want %v", tc.writers, tc.paramType, got, tc.want)
+			}
+		})
+	}
+}
+
+// Guard: мемо-карта параметров работает без БД и кэширует отрицательный
+// результат — кэш-промах не приводит к повторным запросам.
+func TestLookupProcedureParamsMemo_NoDB(t *testing.T) {
+	runner := NewRunner(nil)
+	memo := map[string][]model.SQLParam{
+		"ptest": {{Name: "N", Type: "DSINT_KEY", Direction: "in"}},
+	}
+	params := runner.lookupProcedureParamsMemo(context.Background(), memo, "pTest")
+	if len(params) != 1 || params[0].Type != "DSINT_KEY" {
+		t.Fatalf("memo hit expected, got %v", params)
+	}
+	if unknown := runner.lookupProcedureParamsMemo(context.Background(), memo, "unknownProc"); unknown != nil {
+		t.Fatalf("expected nil for unknown proc without DB, got %v", unknown)
+	}
+	if _, ok := memo["unknownproc"]; !ok {
+		t.Fatal("negative result must be memoized to avoid repeat DB queries")
+	}
+}
+
+// Матрица rule-level кейсов exec-параметров: направление output и провенанс.
+func TestCheckDatatypeExecParams_DirectionAndProvenance(t *testing.T) {
+	pInsParams := map[string][]model.SQLParam{
+		"pins": {
+			{Name: "Number", Type: "DSINT_KEY", Direction: "in"},
+			{Name: "Writer", Type: "DSIDENTIFIER", Direction: "in"},
+		},
+	}
+	pGetParams := map[string][]model.SQLParam{
+		"pget": {{Name: "X", Type: "DSIDENTIFIER", Direction: "out"}},
+	}
+	pGetAndIns := map[string][]model.SQLParam{
+		"pget": {{Name: "X", Type: "DSINT_KEY", Direction: "out"}},
+		"pins": {{Name: "Number", Type: "DSINT_KEY", Direction: "in"}},
+	}
+	pWideParams := map[string][]model.SQLParam{
+		"pwide": {{Name: "ID", Type: "DSIDENTIFIER", Direction: "in"}},
+	}
+	faParams := map[string][]model.SQLParam{
+		"consgetapiprocessid":     {{Name: "ProcessID", Type: "DSINT_KEY", Direction: "out"}},
+		"cons_get_protocolnumber": {{Name: "ProtocolNumber", Type: "DSINT_KEY", Direction: "out"}},
+		"pins": {
+			{Name: "Number", Type: "DSINT_KEY", Direction: "in"},
+			{Name: "ObjectTypeID", Type: "DSINT_KEY", Direction: "in"},
+		},
+	}
+
+	tests := []struct {
+		name         string
+		content      string
+		procParams   map[string][]model.SQLParam
+		wantCount    int
+		wantContains []string
+	}{
+		{
+			name:       "output widening no finding (FA line 86)",
+			content:    "declare @ProcessID DSIDENTIFIER\nexec ConsGetAPIProcessID @ProcessID output",
+			procParams: faParams,
+			wantCount:  0,
+		},
+		{
+			name:         "output narrowing loss with receiving message",
+			content:      "declare @Var DSINT_KEY\nexec pGet @Var output",
+			procParams:   pGetParams,
+			wantCount:    1,
+			wantContains: []string{"при получении из параметра @X", "dsidentifier -> dsint_key"},
+		},
+		{
+			name:         "input numeric narrowing without provenance",
+			content:      "declare @ProtocolNumber DSIDENTIFIER\nexec pIns @Number = @ProtocolNumber, @Writer = @ProtocolNumber",
+			procParams:   pInsParams,
+			wantCount:    1,
+			wantContains: []string{"при передаче в параметр @Number", "dsidentifier -> dsint_key"},
+		},
+		{
+			name:       "input numeric widening no finding",
+			content:    "declare @K DSINT_KEY\nexec pWide @ID = @K",
+			procParams: pWideParams,
+			wantCount:  0,
+		},
+		{
+			name:       "full provenance from out-writer suppresses (FA line 492)",
+			content:    "declare @ProtocolNumber DSIDENTIFIER\nexec Cons_Get_ProtocolNumber @ProtocolNumber = @ProtocolNumber out\nexec pIns @Number = @ProtocolNumber, @ObjectTypeID = @ProtocolNumber",
+			procParams: faParams,
+			wantCount:  0,
+		},
+		{
+			name:         "unresolved writer blocks suppression",
+			content:      "DCL_PROC_BEGIN(pProv)\nas\n  declare @X DSIDENTIFIER\n\n  exec pGet @X out\n\n  select @X = WideCol from tW\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pProv)",
+			procParams:   pGetAndIns,
+			wantCount:    1,
+			wantContains: []string{"при передаче в параметр @Number", "dsidentifier -> dsint_key"},
+		},
+		{
+			name:       "fetch into writer blocks suppression without DB",
+			content:    "DCL_PROC_BEGIN(pProv)\nas\n  declare @X DSIDENTIFIER\n\n  exec pIns @Number = @X\n\n  declare c cursor for select WideCol from tWide\n\n  fetch next from c into @X\n__END_PROCEDURE__(pProv)",
+			procParams: pInsParams,
+			wantCount:  1,
+		},
+		{
+			name:       "update set var writer enables suppression",
+			content:    "DCL_PROC_BEGIN(pProv)\nas\n  declare @X DSIDENTIFIER\n  declare @Y DSINT_KEY\n\n  update tWide set @X = @Y where id = 1\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pProv)",
+			procParams: pInsParams,
+			wantCount:  0,
+		},
+		{
+			name:       "wide input proc param blocks suppression",
+			content:    "DCL_PROC_BEGIN(pTest)\n@X DSIDENTIFIER\nas\n  exec pGet @X out\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pTest)",
+			procParams: pGetAndIns,
+			wantCount:  1,
+		},
+		{
+			name:       "null initializer does not block suppression",
+			content:    "DCL_PROC_BEGIN(pProv)\nas\n  declare @X DSIDENTIFIER = null\n\n  exec pGet @X out\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pProv)",
+			procParams: pGetAndIns,
+			wantCount:  0,
+		},
+		{
+			name:       "multiple compatible writers suppress",
+			content:    "DCL_PROC_BEGIN(pProv)\nas\n  declare @X DSIDENTIFIER\n  declare @Y DSINT_KEY\n\n  set @X = @Y\n\n  select @X = @Y\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pProv)",
+			procParams: pInsParams,
+			wantCount:  0,
+		},
+		{
+			name:         "varchar to dsint_key incompatible",
+			content:      "declare @S varchar(20)\nexec pIns @Number = @S",
+			procParams:   pInsParams,
+			wantCount:    1,
+			wantContains: []string{"Несовместимые типы при передаче в параметр @Number", "varchar(20) -> dsint_key"},
+		},
+		{
+			name:       "null literal argument skipped",
+			content:    "exec pIns @Number = null",
+			procParams: pInsParams,
+			wantCount:  0,
+		},
+		{
+			name:       "literal writer out of range blocks suppression",
+			content:    "declare @X DSIDENTIFIER = 99999999999\nexec pIns @Number = @X",
+			procParams: pInsParams,
+			wantCount:  1,
+		},
+		{
+			name:       "literal writer in range enables suppression",
+			content:    "declare @X DSIDENTIFIER = 5\nexec pIns @Number = @X",
+			procParams: pInsParams,
+			wantCount:  0,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, parsed, file := newExecProvRunner(t, tc.content, tc.procParams)
+			findings, err := runner.checkDatatypeExecParams(context.Background(), parsed, file)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(findings) != tc.wantCount {
+				msgs := make([]string, 0, len(findings))
+				for _, f := range findings {
+					msgs = append(msgs, f.Message)
+				}
+				t.Fatalf("expected %d findings, got %d: %v", tc.wantCount, len(findings), msgs)
+			}
+			if tc.wantCount == 1 && len(tc.wantContains) > 0 {
+				for _, sub := range tc.wantContains {
+					if !strings.Contains(findings[0].Message, sub) {
+						t.Fatalf("message %q does not contain %q", findings[0].Message, sub)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Матрица доработок по ревью кода: B1 (литералы и семейства типов), B2
+// (слепые зоны сбора писателей), S1 (типизированные fetch/select-писатели),
+// S3 (отнесение писателей к области процедуры).
+func TestCheckDatatypeExecParams_ReviewFixes(t *testing.T) {
+	pInsParams := map[string][]model.SQLParam{
+		"pins": {{Name: "Number", Type: "DSINT_KEY", Direction: "in"}},
+	}
+	pGetAndIns := map[string][]model.SQLParam{
+		"pget": {{Name: "X", Type: "DSINT_KEY", Direction: "out"}},
+		"pins": {{Name: "Number", Type: "DSINT_KEY", Direction: "in"}},
+	}
+
+	tests := []struct {
+		name         string
+		content      string
+		procParams   map[string][]model.SQLParam
+		colTypes     map[string]string
+		wantCount    int
+		wantContains []string
+	}{
+		{
+			name:         "B1: string literal writer does not suppress incompatible family",
+			content:      "DCL_PROC_BEGIN(pProv)\nas\n  declare @X varchar(20) = 'abc'\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pProv)",
+			procParams:   pInsParams,
+			wantCount:    1,
+			wantContains: []string{"Несовместимые типы при передаче в параметр @Number", "varchar(20) -> dsint_key"},
+		},
+		{
+			name:       "B2a: fetch with unknown cursor blocks suppression",
+			content:    "DCL_PROC_BEGIN(pProv)\nas\n  declare @X DSIDENTIFIER\n\n  exec pGet @X out\n\n  fetch next from cUnknown into @X\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pProv)",
+			procParams: pGetAndIns,
+			wantCount:  1,
+		},
+		{
+			name:       "B2a: fetch extra variable without expression blocks suppression",
+			content:    "DCL_PROC_BEGIN(pProv)\nas\n  declare @Extra DSIDENTIFIER\n  declare c cursor for select WideCol from tWide\n\n  fetch next from c into @Main, @Extra\n\n  exec pIns @Number = @Extra\n__END_PROCEDURE__(pProv)",
+			procParams: pInsParams,
+			wantCount:  1,
+		},
+		{
+			name:       "B2b: set inside block comment is not a writer",
+			content:    "DCL_PROC_BEGIN(pProv)\nas\n  declare @X DSIDENTIFIER\n\n  /* commented out\n  set @X = 1\n  */\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pProv)",
+			procParams: pInsParams,
+			wantCount:  1,
+		},
+		{
+			name:       "B2c: compound set assignment enables suppression",
+			content:    "DCL_PROC_BEGIN(pProv)\nas\n  declare @X DSINT_KEY\n  declare @Y DSINT_KEY\n\n  set @X += @Y\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pProv)",
+			procParams: pInsParams,
+			wantCount:  0,
+		},
+		{
+			name:       "B2d: declare initializer with '=' on next line enables suppression",
+			content:    "DCL_PROC_BEGIN(pProv)\nas\n  declare @Y DSINT_KEY\n  declare @X DSIDENTIFIER\n    = @Y\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pProv)",
+			procParams: pInsParams,
+			wantCount:  0,
+		},
+		{
+			name:       "S1: typed fetch writer blocks suppression",
+			content:    "DCL_PROC_BEGIN(pProv)\nas\n  declare @X DSIDENTIFIER\n\n  exec pGet @X out\n\n  declare c cursor for select WideCol from tWide\n\n  fetch next from c into @X\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pProv)",
+			procParams: pGetAndIns,
+			colTypes:   map[string]string{"twide|widecol": "DSIDENTIFIER"},
+			wantCount:  1,
+		},
+		{
+			name:       "S1: typed select-assign writer enables suppression",
+			content:    "DCL_PROC_BEGIN(pProv)\nas\n  declare @X DSIDENTIFIER\n\n  select @X = tk.KeyCol from tKeys tk\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pProv)",
+			procParams: pInsParams,
+			colTypes:   map[string]string{"tkeys|keycol": "DSINT_KEY"},
+			wantCount:  0,
+		},
+		{
+			name:       "S3: param writer of another procedure does not suppress (FN protection)",
+			content:    "DCL_PROC_BEGIN(pA)\n@X DSINT_KEY\nas\n  select 1\n__END_PROCEDURE__(pA)\n\nDCL_PROC_BEGIN(pB)\nas\n  declare @X DSIDENTIFIER\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pB)",
+			procParams: pInsParams,
+			wantCount:  1,
+		},
+		{
+			name:       "S3: scoped lookup enables suppression by in-proc writer",
+			content:    "DCL_PROC_BEGIN(pA)\n@X DSIDENTIFIER\nas\n  select 1\n__END_PROCEDURE__(pA)\n\nDCL_PROC_BEGIN(pB)\nas\n  declare @X DSIDENTIFIER\n\n  exec pGet @X out\n\n  exec pIns @Number = @X\n__END_PROCEDURE__(pB)",
+			procParams: pGetAndIns,
+			wantCount:  0,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, parsed, file := newExecProvRunner(t, tc.content, tc.procParams)
+			for k, v := range tc.colTypes {
+				runner.colTypeCache[k] = v
+			}
+			findings, err := runner.checkDatatypeExecParams(context.Background(), parsed, file)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(findings) != tc.wantCount {
+				msgs := make([]string, 0, len(findings))
+				for _, f := range findings {
+					msgs = append(msgs, f.Message)
+				}
+				t.Fatalf("expected %d findings, got %d: %v", tc.wantCount, len(findings), msgs)
+			}
+			if tc.wantCount == 1 && len(tc.wantContains) > 0 {
+				for _, sub := range tc.wantContains {
+					if !strings.Contains(findings[0].Message, sub) {
+						t.Fatalf("message %q does not contain %q", findings[0].Message, sub)
+					}
+				}
+			}
+		})
 	}
 }
 

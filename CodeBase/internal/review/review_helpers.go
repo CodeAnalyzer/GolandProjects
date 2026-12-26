@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/codebase/internal/encoding"
 	"github.com/codebase/internal/model"
@@ -1341,14 +1342,34 @@ func datetimePrecisionRank(dataType string) int {
 	}
 }
 
-// hasPrecisionLoss классифицирует отношение между sourceType и targetType.
-// Возвращает ("loss", true) при сужении точности, ("incompatible", true) при несовместимых типах,
-// ("", false) если типы совместимы или сужения нет.
+// hasPrecisionLoss определяет несовместимость или потерю точности при
+// присваивании sourceType -> targetType. Возвращает ("loss", true) при сужении
+// точности, ("incompatible", true) при несовместимых типах, ("", false) если
+// типы совместимы или сужения нет. Приоритет веток:
+//  1. обе стороны резолвятся numericPrecisionScale (числовые типы с известной
+//     точностью, включая DS-псевдонимы dsint_key/dsidentifier/dsbigint и т.п.)
+//     — сравнение precision/scale выполняется до семантических групп:
+//     физически это одна числовая семья, и вердикт «несовместимость» для
+//     пары numeric(15,0) -> numeric(10,0) ложен; сужение считается потерей
+//     точности, расширение — не finding;
+//  2. разные семантические группы typeGroup — «incompatible»;
+//  3. одна группа — сужение через isPotentialPrecisionLoss или длину varchar.
 func hasPrecisionLoss(sourceType, targetType string) (kind string, ok bool) {
 	source := normalizeDataType(sourceType)
 	target := normalizeDataType(targetType)
 	if source == "" || target == "" || source == target {
 		return "", false
+	}
+
+	// Числовые типы с известной точностью сравниваются по precision/scale
+	// до группировки: dsidentifier(15,0) и dsint_key(10,0) — одна числовая семья.
+	if sourceP, sourceS, sourceOK := numericPrecisionScale(source); sourceOK {
+		if targetP, targetS, targetOK := numericPrecisionScale(target); targetOK {
+			if sourceP > targetP || sourceS > targetS {
+				return "loss", true
+			}
+			return "", false
+		}
 	}
 
 	sg := typeGroup(source)
@@ -2053,6 +2074,519 @@ func setDefaultVariableType(result map[string]string, name string, typeName stri
 		return
 	}
 	result[name] = typeName
+}
+
+// ============================================================================
+// Провенанс переменных для проверки exec-параметров правила datatype
+// ============================================================================
+
+// Маркеры типов писателей в карте точек записи (collectVariableWriteSites):
+//
+//	"null"      — инициализатор declare NULL, совместим с любым параметром;
+//	"lit:<raw>" — литеральный писатель (число/строка); совместимость проверяется
+//	              по фактическому значению при сравнении с параметром;
+//	""          — нерезолвленный писатель: провенанс неполный, подавление
+//	              запрещено (консервативно).
+const (
+	writerTypeNull          = "null"
+	writerTypeLiteralPrefix = "lit:"
+)
+
+// reExecReturnValue выделяет присваивание возвращаемого значения
+// "exec @var = proc ..." — писатель с типом int.
+var reExecReturnValue = regexp.MustCompile(`(?i)\bexec\s+(@[A-Za-z_][A-Za-z0-9_]*)\s*=`)
+
+// writeSiteEntry — одна точка записи: тип писателя и строка файла.
+// line <= 0 — строка неизвестна: писатель консервативно считается глобальным.
+type writeSiteEntry struct {
+	line int
+	wt   string
+}
+
+// procSpan — диапазон строк процедуры в файле.
+type procSpan struct {
+	start, end int
+}
+
+// variableWriteSites — точки записи переменных файла с привязкой к строкам и
+// диапазонами процедур. Писатели учитываются по области процедуры, содержащей
+// строку проверки: параметры и операторы чужой процедуры писателями не являются
+// (иначе одноимённая переменная другой процедуры включала бы ложное подавление).
+type variableWriteSites struct {
+	sites map[string][]writeSiteEntry
+	spans []procSpan
+}
+
+// procScopeAt возвращает индекс процедуры, содержащей строку line, или -1
+// (вне процедур).
+func procScopeAt(spans []procSpan, line int) int {
+	for i, sp := range spans {
+		if line >= sp.start && line <= sp.end {
+			return i
+		}
+	}
+	return -1
+}
+
+// writersForLine возвращает типы писателей переменной, относящиеся к той же
+// области (процедура или вне-процедурный контекст), что и строка line.
+// Писатели с неизвестной строкой консервативно включаются всегда.
+func (w *variableWriteSites) writersForLine(varName string, line int) []string {
+	if w == nil {
+		return nil
+	}
+	scope := procScopeAt(w.spans, line)
+	var result []string
+	for _, e := range w.sites[normalizeVariableName(varName)] {
+		if e.line <= 0 {
+			result = append(result, e.wt)
+			continue
+		}
+		if procScopeAt(w.spans, e.line) == scope {
+			result = append(result, e.wt)
+		}
+	}
+	return result
+}
+
+// lookupProcedureParamsMemo возвращает параметры процедуры через мемо-карту:
+// cachedLookupProcedureParams при промахе не кэширует результат
+// (review_lookup.go), поэтому без общей мемо провенанс и основной цикл
+// проверки дублировали бы запросы к БД по каждому вызову.
+func (r *Runner) lookupProcedureParamsMemo(ctx context.Context, memo map[string][]model.SQLParam, procName string) []model.SQLParam {
+	key := normalizeIdentifier(procName)
+	if params, ok := memo[key]; ok {
+		return params
+	}
+	params := r.cachedLookupProcedureParams(ctx, procName)
+	memo[key] = params
+	return params
+}
+
+// resolveAssignmentWriterTypes возвращает типы писателя для выражения RHS
+// присваивания переменной. Маркеры: "null" — NULL-выражение (совместим с любым
+// параметром); "lit:<raw>" — числовой или строковый литерал (совместимость по
+// фактическому значению при сравнении с параметром); тип выражения резолвится
+// штатной механикой правила: колонки через resolveExpressionTypes (когда есть
+// FROM-контекст), затем resolveArgType. Пустая строка — нерезолвленный писатель
+// (консервативно блокирует подавление).
+func (r *Runner) resolveAssignmentWriterTypes(ctx context.Context, expr string, aliasMap map[string]string, variableTypes map[string]string) []string {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return []string{""}
+	}
+	if strings.EqualFold(trimmed, "null") {
+		return []string{writerTypeNull}
+	}
+	if reNumericLiteral.MatchString(trimmed) || strings.HasPrefix(trimmed, "'") {
+		return []string{writerTypeLiteralPrefix + trimmed}
+	}
+	var sourceTypes []string
+	if len(aliasMap) > 0 {
+		sourceTypes = r.resolveExpressionTypes(ctx, trimmed, aliasMap)
+	}
+	if len(sourceTypes) == 0 {
+		if argType := r.resolveArgType(ctx, trimmed, variableTypes, aliasMap); argType != "" {
+			sourceTypes = []string{argType}
+		}
+	}
+	if len(sourceTypes) == 0 {
+		return []string{""}
+	}
+	result := make([]string, 0, len(sourceTypes))
+	for _, t := range sourceTypes {
+		result = append(result, normalizeDataType(t))
+	}
+	return result
+}
+
+// collectVariableWriteSites собирает для каждой скалярной переменной файла все
+// точки записи, их типы и строки. Полнота набора форм обязательна: неучтённая
+// форма записи сужает множество писателей и даёт ложное подавление finding'а
+// (ложное отрицание). Формы:
+//  1. параметры процедур файла — начальные писатели с декларированным типом
+//     (строка = LineStart процедуры);
+//  2. инициализаторы declare (@x TYPE = expr; '=' может быть на следующей
+//     строке; NULL — совместимый писатель, литерал — проверка значения при
+//     сравнении, выражение — тип RHS);
+//  3. SELECT @x = <expr> — тип RHS через resolveAssignmentWriterTypes;
+//  4. SET @x = <expr> и составные SET @x +=/-=/*=//=%= — построчно по контенту,
+//     очищенному от комментариев с переносом состояния блочных комментариев
+//     между строками (иначе `set` внутри /* */ становится фантомным писателем);
+//  5. UPDATE ... SET @x = <expr> — тип RHS с aliasMap из FROM;
+//  6. output-параметры exec-вызовов — тип писателя = тип параметра callee
+//     (через мемо-карту параметров);
+//  7. exec @x = proc — возвращаемое значение, писатель int (строковые литералы
+//     вызова маскируются, чтобы не ловить @var внутри строк);
+//  8. FETCH ... INTO @x — типы колонок ближайшей декларации курсора; при
+//     неизвестном курсоре и для переменных сверх списка выражений —
+//     нерезолвленный писатель.
+//
+// Результат: имя переменной (normalizeVariableName, без '@') -> точки записи
+// с привязкой к строкам; пустая строка типа — нерезолвленный писатель.
+func (r *Runner) collectVariableWriteSites(ctx context.Context, parsed *sqlparser.ParseResult, content string, variableTypes map[string]string, paramMemo map[string][]model.SQLParam) *variableWriteSites {
+	w := &variableWriteSites{sites: make(map[string][]writeSiteEntry)}
+	addWriter := func(varName, writerType string, line int) {
+		name := normalizeVariableName(varName)
+		if name == "" {
+			return
+		}
+		w.sites[name] = append(w.sites[name], writeSiteEntry{line: line, wt: writerType})
+	}
+
+	// Диапазоны процедур — для ограничения области писателей.
+	for _, proc := range parsed.Procedures {
+		if proc == nil {
+			continue
+		}
+		end := proc.LineEnd
+		if end <= 0 {
+			end = 1 << 30 // незакрытая процедура — до конца файла
+		}
+		w.spans = append(w.spans, procSpan{start: proc.LineStart, end: end})
+	}
+
+	// 1. Параметры процедур файла — начальные писатели (строка LineStart).
+	for _, proc := range parsed.Procedures {
+		if proc == nil {
+			continue
+		}
+		for _, p := range proc.Params {
+			addWriter(p.Name, normalizeDataType(p.Type), proc.LineStart)
+		}
+	}
+
+	// 2. Инициализаторы declare: после токена типа (пробелы/переносы) ищем '='
+	// и берём выражение до верхнеуровневой запятой — splitTopLevelCSV учитывает
+	// скобки, вызовы функций с запятой внутри не рвутся. Строка точки записи —
+	// строка начала declare-блока (блоки — точные подстроки контента в порядке
+	// следования, поэтому позиция ищется последовательно).
+	searchFrom := 0
+	for _, rawBlock := range extractDeclareBlocks(content) {
+		blockLine := 0
+		if idx := strings.Index(content[searchFrom:], rawBlock); idx >= 0 {
+			startIdx := searchFrom + idx
+			searchFrom = startIdx + len(rawBlock)
+			blockLine = 1 + strings.Count(content[:startIdx], "\n")
+		}
+		block := removeComments(rawBlock)
+		for _, loc := range reDeclareVar.FindAllStringSubmatchIndex(block, -1) {
+			if len(loc) < 6 {
+				continue
+			}
+			rest := block[loc[5]:]
+			i := 0
+			for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t' || rest[i] == '\r' || rest[i] == '\n') {
+				i++
+			}
+			if i >= len(rest) || rest[i] != '=' {
+				continue
+			}
+			parts := splitTopLevelCSV(rest[i+1:])
+			if len(parts) == 0 {
+				continue
+			}
+			expr := truncateInitializerExpr(strings.TrimSpace(parts[0]))
+			if expr == "" {
+				continue
+			}
+			name := block[loc[2]:loc[3]]
+			for _, wt := range r.resolveAssignmentWriterTypes(ctx, expr, nil, variableTypes) {
+				addWriter("@"+name, wt, blockLine)
+			}
+		}
+	}
+
+	// 3. SELECT @x = ... из query-фрагментов.
+	for _, fragment := range parsed.Fragments {
+		if fragment == nil {
+			continue
+		}
+		if stmt, ok := parseSelectAssignStatement(fragment.QueryText); ok {
+			aliasMap := parseAliasMap(stmt.FromClause)
+			for _, a := range stmt.Assignments {
+				for _, wt := range r.resolveAssignmentWriterTypes(ctx, a.Expression, aliasMap, variableTypes) {
+					addWriter(a.TargetVariable, wt, fragment.LineNumber)
+				}
+			}
+		}
+	}
+
+	// 4. Standalone SET @x = ... и составные SET @x +=/-=/*=//=%= (построчно,
+	// по контенту с уже снятыми комментариями: stripCommentsFromText переносит
+	// состояние блочного комментария между строками, поэтому `set` внутри
+	// многострочного /* */ не даёт фантомного писателя).
+	stripped := stripCommentsFromText(content)
+	strippedLines := strings.Split(stripped, "\n")
+	for lineNum, line := range strippedLines {
+		trimmed := strings.TrimSpace(line)
+		if len(trimmed) < 8 || !strings.EqualFold(trimmed[:4], "set ") {
+			continue
+		}
+		for _, part := range splitTopLevelCSV(strings.TrimSpace(trimmed[4:])) {
+			eqIdx := strings.Index(part, "=")
+			if eqIdx <= 0 {
+				continue
+			}
+			// Составные операторы: +=, -=, *=, /=, %= — цель до оператора,
+			// '@x <op>= expr' эквивалентно '@x = @x <op> expr' (тип писателя —
+			// тип арифметического выражения).
+			compound := ""
+			cut := eqIdx
+			if eqIdx >= 1 && strings.ContainsRune("+-*/%", rune(part[eqIdx-1])) {
+				compound = string(part[eqIdx-1])
+				cut = eqIdx - 1
+			}
+			target := strings.TrimSpace(part[:cut])
+			if !strings.HasPrefix(target, "@") {
+				continue
+			}
+			expr := strings.TrimSpace(part[eqIdx+1:])
+			var writerTypes []string
+			if compound != "" {
+				writerTypes = r.resolveAssignmentWriterTypes(ctx, target+" "+compound+" "+expr, nil, variableTypes)
+			} else {
+				writerTypes = r.resolveAssignmentWriterTypes(ctx, expr, nil, variableTypes)
+			}
+			for _, wt := range writerTypes {
+				addWriter(target, wt, lineNum+1)
+			}
+		}
+	}
+
+	// 5. UPDATE ... SET @x = <expr>.
+	for _, fragment := range parsed.Fragments {
+		if fragment == nil {
+			continue
+		}
+		if stmt, ok := parseUpdateSetStatement(fragment.QueryText); ok {
+			aliasMap := parseAliasMap(stmt.FromClause)
+			for _, a := range stmt.Assignments {
+				if !strings.HasPrefix(strings.TrimSpace(a.Target), "@") {
+					continue
+				}
+				for _, wt := range r.resolveAssignmentWriterTypes(ctx, a.Expression, aliasMap, variableTypes) {
+					addWriter(a.Target, wt, fragment.LineNumber)
+				}
+			}
+		}
+	}
+
+	// 6-7. Exec-вызовы: output-параметры и возвращаемое значение.
+	if r.exec != nil {
+		for _, call := range dedupeProcedureCalls(parsed.Calls) {
+			if call.Line < 1 || call.Line > len(r.exec.lines) {
+				continue
+			}
+			callText := collectExecCallLines(r.exec.lines, call.Line)
+			if callText == "" {
+				continue
+			}
+			// 7. exec @x = proc → писатель int. Строковые литералы вызова
+			// маскируются, чтобы '@var = ' внутри строкового аргумента не дал
+			// фантомного писателя.
+			cleanedCall := maskLexemes(removeComments(callText), true)
+			if m := reExecReturnValue.FindStringSubmatch(cleanedCall); m != nil {
+				addWriter(m[1], "int", call.Line)
+			}
+			// 6. output-аргументы → тип параметра callee.
+			args := parseExecArguments(callText, call.Name)
+			params := r.lookupProcedureParamsMemo(ctx, paramMemo, call.Name)
+			paramMap := make(map[string]model.SQLParam, len(params))
+			for _, p := range params {
+				paramMap[normalizeIdentifier(p.Name)] = p
+			}
+			for i, arg := range args {
+				if arg.VarName == "" {
+					continue
+				}
+				// Матчинг параметра — как в правиле: именованные по имени,
+				// позиционные по индексу (порядку аргументов).
+				var matched *model.SQLParam
+				if arg.IsNamed {
+					if pm, ok := paramMap[arg.Name]; ok {
+						matched = &pm
+					}
+				} else if i < len(params) {
+					matched = &params[i]
+				}
+				isOut := arg.IsOutput
+				if matched != nil {
+					dir := strings.ToLower(strings.TrimSpace(matched.Direction))
+					if dir == "out" || dir == "inout" {
+						isOut = true
+					}
+					if isOut {
+						addWriter(arg.VarName, normalizeDataType(matched.Type), call.Line)
+					}
+				} else if isOut {
+					// Параметры callee неизвестны — нерезолвленный писатель.
+					addWriter(arg.VarName, "", call.Line)
+				}
+			}
+		}
+	}
+
+	// 8. FETCH ... INTO — типы колонок ближайшей декларации курсора; без
+	// деклараций вообще (или с неизвестным курсором) все переменные FETCH
+	// получают нерезолвленного писателя — совместимый писатель другой формы
+	// иначе давал бы ложное подавление.
+	cursorDeclarations := parseCursorDeclarations(content)
+	for _, fragment := range parsed.Fragments {
+		if fragment == nil {
+			continue
+		}
+		stmt, ok := parseFetchIntoStatement(fragment.QueryText)
+		if !ok {
+			continue
+		}
+		fetchLine := fetchIntoStatementLine(fragment.QueryText, fragment.LineNumber)
+		cursorDecl, exists := nearestCursorDeclaration(cursorDeclarations, stmt.CursorName, fetchLine)
+		if !exists {
+			for _, v := range stmt.Variables {
+				addWriter(v, "", fetchLine)
+			}
+			continue
+		}
+		aliasMap := parseAliasMap(cursorDecl.FromClause)
+		defaultTable := parseFirstFromTable(cursorDecl.FromClause)
+		for i := 0; i < len(stmt.Variables); i++ {
+			if i >= len(cursorDecl.SelectExpressions) {
+				// Переменных больше, чем выражений курсора —
+				// нерезолвленный писатель для лишних переменных.
+				addWriter(stmt.Variables[i], "", fetchLine)
+				continue
+			}
+			sourceExpr := strings.TrimSpace(cursorDecl.SelectExpressions[i])
+			if sourceExpr == "" {
+				addWriter(stmt.Variables[i], "", fetchLine)
+				continue
+			}
+			types := r.resolveCursorSourceTypes(ctx, sourceExpr, aliasMap, defaultTable)
+			if len(types) == 0 {
+				addWriter(stmt.Variables[i], "", fetchLine)
+				continue
+			}
+			for _, t := range types {
+				addWriter(stmt.Variables[i], normalizeDataType(t), fetchLine)
+			}
+		}
+	}
+
+	return w
+}
+
+// truncateInitializerExpr обрезает выражение инициализатора declare по
+// ближайшей границе оператора: последний declare процедуры без следующего
+// оператора даёт блок до конца контента (включая маркеры proc-обёрток вроде
+// __END_PROCEDURE__), и хвост иначе попадает в выражение, ломая резолв типа
+// писателя. Позиции внутри строковых литералов (нечётное число кавычек) и
+// строки, не начинающиеся с ключевого слова, не считаются границей —
+// многострочные выражения остаются целыми.
+func truncateInitializerExpr(expr string) string {
+	for i := 0; i < len(expr); i++ {
+		if expr[i] != '\n' {
+			continue
+		}
+		if strings.Count(expr[:i], "'")%2 == 1 {
+			continue
+		}
+		rest := strings.ToLower(strings.TrimSpace(expr[i+1:]))
+		if rest == "" || !initializerTailIsStmtKeyword(rest) {
+			continue
+		}
+		return strings.TrimSpace(expr[:i])
+	}
+	return expr
+}
+
+// initializerTailIsStmtKeyword определяет, начинается ли хвост выражения
+// (после переноса строки) с ключевого слова оператора или маркера
+// proc-обёртки — такая позиция является границей инициализатора.
+func initializerTailIsStmtKeyword(rest string) bool {
+	for _, kw := range []string{
+		"exec", "select", "insert", "update", "delete", "set",
+		"if", "while", "print", "return", "create", "alter",
+		"drop", "go", "begin", "end", "declare", "truncate",
+		"merge", "with", "waitfor", "raiserror", "throw",
+	} {
+		if strings.HasPrefix(rest, kw) {
+			return true
+		}
+	}
+	return strings.HasPrefix(rest, "__end_procedure__") || strings.HasPrefix(rest, "__begin_procedure__") ||
+		strings.HasPrefix(rest, "dcl_proc_begin") || strings.HasPrefix(rest, "dcl_proc_end")
+}
+
+// writeSitesCompatibleWithParam определяет, можно ли подавить finding по
+// аргументу на основании провенанса: точек записи ≥ 1 и каждая совместима
+// с типом параметра без потери точности. Пустая строка (нерезолвленный
+// писатель) и непроверяемый литерал консервативно блокируют подавление.
+// Литеральные писатели проверяются по фактическому значению И семейству:
+// строковый литерал совместим только со строковым параметром (иначе пара
+// была бы «Несовместимые типы» независимо от значения), числовой — с числовым
+// параметром с известной точностью либо со строковым (N2: конвертация числа
+// в строку без потерь, проверяется только длина текста литерала).
+func writeSitesCompatibleWithParam(writers []string, paramType string) bool {
+	if len(writers) == 0 {
+		return false
+	}
+	for _, wt := range writers {
+		switch {
+		case wt == writerTypeNull:
+			continue
+		case strings.HasPrefix(wt, writerTypeLiteralPrefix):
+			raw := strings.TrimSpace(wt[len(writerTypeLiteralPrefix):])
+			lit := strings.ToLower(raw)
+			isString := strings.HasPrefix(lit, "n'") || strings.HasPrefix(raw, "'")
+			if reNumericLiteral.MatchString(raw) {
+				if typeGroup(paramType) == "string" {
+					// N2: числовой литерал в строковый параметр конвертируется
+					// без потерь — проверяется только длина текста литерала
+					// (без знака) против длины целевого типа.
+					if tgtLen, ok := varcharLength(paramType); ok && len(strings.TrimLeft(raw, "+-")) > tgtLen {
+						return false
+					}
+					continue
+				}
+				// Числовой литерал — только числовой параметр с известной
+				// точностью (строка/дата — разные семейства).
+				if _, _, ok := numericPrecisionScale(paramType); !ok {
+					return false
+				}
+				if !literalFitsType(raw, paramType) {
+					return false
+				}
+				continue
+			}
+			if isString {
+				// Строковый литерал — только строковый параметр; длина
+				// считается в рунах после снятия кавычек и раскодирования
+				// удвоения ('' -> '), N-префикс не учитывается в длине.
+				if typeGroup(paramType) != "string" {
+					return false
+				}
+				body := raw
+				if strings.HasPrefix(lit, "n'") {
+					body = raw[1:]
+				}
+				body = strings.TrimSuffix(strings.TrimPrefix(body, "'"), "'")
+				body = strings.ReplaceAll(body, "''", "'")
+				if tgtLen, ok := varcharLength(paramType); ok && utf8.RuneCountInString(body) > tgtLen {
+					return false
+				}
+				continue
+			}
+			return false
+		case wt == "":
+			return false
+		default:
+			if _, loss := hasPrecisionLoss(wt, paramType); loss {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // extractCurrentProcName определяет имя текущей процедуры из parsed-результата
