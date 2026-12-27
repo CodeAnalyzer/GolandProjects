@@ -1085,6 +1085,9 @@ func TestAnalyzeStatementForForceOrder2Tbl_MissingMacro(t *testing.T) {
 	if finding.Rule != RuleForceOrder2Tbl {
 		t.Fatalf("expected RuleForceOrder2Tbl, got %s", finding.Rule)
 	}
+	if !strings.Contains(finding.Message, "M_FORCEORDER_WO_LOOPJOIN_NOSPOOL") {
+		t.Fatalf("message should list M_FORCEORDER_WO_LOOPJOIN_NOSPOOL, got: %s", finding.Message)
+	}
 }
 
 func TestAnalyzeStatementForForceOrder2Tbl_WithMacro(t *testing.T) {
@@ -1114,6 +1117,20 @@ func TestAnalyzeStatementForForceOrder2Tbl_WithNospool(t *testing.T) {
 	finding := analyzeStatementForForceOrder2Tbl(lines, 1, file)
 	if finding != nil {
 		t.Fatalf("expected no finding when M_FORCEORDER_NOSPOOL present, got: %+v", finding)
+	}
+}
+
+func TestAnalyzeStatementForForceOrder2Tbl_WithWoLoopjoinNospool(t *testing.T) {
+	lines := []string{
+		"select * from t1",
+		"inner join t2 on t1.id = t2.id",
+		"M_FORCEORDER_WO_LOOPJOIN_NOSPOOL",
+	}
+	file := &indexedFile{Path: "test.sql", DsProductID: 1}
+
+	finding := analyzeStatementForForceOrder2Tbl(lines, 1, file)
+	if finding != nil {
+		t.Fatalf("expected no finding when M_FORCEORDER_WO_LOOPJOIN_NOSPOOL present, got: %+v", finding)
 	}
 }
 
@@ -7806,6 +7823,9 @@ func TestSqlMacrosMap_ContainsKnownMacros(t *testing.T) {
 	if !sqlMacrosMap["m_log_table"] {
 		t.Fatalf("m_log_table should be in sqlMacrosMap")
 	}
+	if !sqlMacrosMap["m_forceorder_wo_loopjoin_nospool"] {
+		t.Fatalf("m_forceorder_wo_loopjoin_nospool should be in sqlMacrosMap")
+	}
 }
 
 func TestFilterKnownNames_FiltersMacros(t *testing.T) {
@@ -7830,6 +7850,51 @@ func TestExtractOrderByColumns_Simple(t *testing.T) {
 	}
 	if cols[1] != "b" {
 		t.Fatalf("expected 'b', got %q", cols[1])
+	}
+}
+
+func TestExtractOrderByColumns_ForceOrderWoLoopjoinNospool(t *testing.T) {
+	cols := extractOrderByColumns("select a from t union select b from t2 order by a, b M_FORCEORDER_WO_LOOPJOIN_NOSPOOL")
+	if len(cols) != 2 {
+		t.Fatalf("expected 2 cols, got %d: %v", len(cols), cols)
+	}
+	if cols[0] != "a" || cols[1] != "b" {
+		t.Fatalf("expected [a b], got %v", cols)
+	}
+}
+
+func TestCheckUseEqColumn_ConditionEndsAtForceOrderWoLoopjoinNospool(t *testing.T) {
+	// Строка после макроса не должна считаться продолжением условия: иначе
+	// «хвост» (`and tB.ID = tB.ID` / exec named-args) попадает в буфер условия
+	// и даёт лишние finding'и. Положительный контроль — finding на самом условии.
+	content := `select a from tA
+ where tA.ID = tA.ID
+ M_FORCEORDER_WO_LOOPJOIN_NOSPOOL
+   and tB.ID = tB.ID
+exec SomeProc @X = @X
+`
+	r := &Runner{}
+	path := normalizePath("test.sql")
+	r.exec = &reviewExecContext{
+		filePath:    path,
+		content:     []byte(content),
+		lines:       strings.Split(content, "\n"),
+		macroResult: replaceMacros(content),
+	}
+	defer func() { r.exec = nil }()
+
+	findings, err := r.checkUseEqColumn(context.Background(), &indexedFile{Path: path, DsProductID: 1})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("findings count = %d, want 1 (только tA.ID = tA.ID на строке условия): %#v", len(findings), findings)
+	}
+	if findings[0].Line != 2 {
+		t.Fatalf("finding line = %d, want 2", findings[0].Line)
+	}
+	if strings.Contains(findings[0].Message, "@X") {
+		t.Fatalf("@X = @X из exec не должен попадать в finding: %s", findings[0].Message)
 	}
 }
 
@@ -7895,6 +7960,7 @@ func TestContainsForceOrderMacro(t *testing.T) {
 		{"select * from t M_FORCEORDER_NOSPOOL", true},
 		{"select * from t M_FORCEORDER_FAST", true},
 		{"select * from t M_FORCEORDER_WO_LOOPJOIN", true},
+		{"select * from t M_FORCEORDER_WO_LOOPJOIN_NOSPOOL", true},
 		{"select * from t m_forceorder", true},
 		{"select * from t", false},
 		{"select * from t where x = 1", false},

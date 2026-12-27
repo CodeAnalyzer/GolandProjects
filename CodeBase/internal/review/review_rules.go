@@ -935,10 +935,20 @@ func analyzeStatementForForceOrder2Tbl(lines []string, startLine int, file *inde
 		tableNames = append(tableNames, normalizeIdentifier(t.TableName))
 	}
 
+	// Остальные допустимые force-order макросы для текста сообщения собираются
+	// из единого списка forceOrderMacros; M_FORCEORDER исключается по имени,
+	// а не по позиции в списке (перестановка элементов не меняет текст).
+	otherForceOrder := make([]string, 0, len(forceOrderMacros))
+	for _, macro := range forceOrderMacros {
+		if macro != "M_FORCEORDER" {
+			otherForceOrder = append(otherForceOrder, macro)
+		}
+	}
+
 	return &Finding{
 		Rule:             RuleForceOrder2Tbl,
 		Severity:         SeverityDeployStopper,
-		Message:          fmt.Sprintf("Запрос с %d таблицами (%s) требует макроса M_FORCEORDER (или M_FORCEORDER_NOSPOOL, M_FORCEORDER_FAST, M_FORCEORDER_WO_LOOPJOIN)", len(tables), strings.Join(tableNames, ", ")),
+		Message:          fmt.Sprintf("Запрос с %d таблицами (%s) требует макроса M_FORCEORDER (или %s)", len(tables), strings.Join(tableNames, ", "), strings.Join(otherForceOrder, ", ")),
 		File:             file.Path,
 		Line:             startLine,
 		Object:           strings.Join(tableNames, ", "),

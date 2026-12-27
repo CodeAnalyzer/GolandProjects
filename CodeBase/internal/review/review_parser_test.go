@@ -295,6 +295,7 @@ func TestHasConditionEnded_MacrosAndBatchSeparators(t *testing.T) {
 	}{
 		{"M_FORCEORDER ends condition", "M_FORCEORDER", true},
 		{"M_FORCEORDER_NOSPOOL ends condition", "M_FORCEORDER_NOSPOOL", true},
+		{"M_FORCEORDER_WO_LOOPJOIN_NOSPOOL ends condition", "M_FORCEORDER_WO_LOOPJOIN_NOSPOOL", true},
 		{"M_KEEPPLAN ends condition", "M_KEEPPLAN", true},
 		{"M_ISOLAT ends condition", "M_ISOLAT", true},
 		{"go ends condition", "go", true},

@@ -1,6 +1,9 @@
 package review
 
-import "regexp"
+import (
+	"regexp"
+	"strings"
+)
 
 type RuleID string
 
@@ -105,7 +108,19 @@ var (
 		"M_FORCEORDER_NOSPOOL",
 		"M_FORCEORDER_FAST",
 		"M_FORCEORDER_WO_LOOPJOIN",
+		"M_FORCEORDER_WO_LOOPJOIN_NOSPOOL",
 	}
+
+	// forceOrderMacrosLower — предвычисленные lowercase-имена forceOrderMacros
+	// для сравнения через findKeywordPosition в hasConditionEnded (без ToLower
+	// на каждый вызов).
+	forceOrderMacrosLower = func() []string {
+		out := make([]string, len(forceOrderMacros))
+		for i, macro := range forceOrderMacros {
+			out[i] = strings.ToLower(macro)
+		}
+		return out
+	}()
 
 	allowedTableHints = []string{
 		"M_INDEX",
@@ -219,9 +234,9 @@ var sqlFunctionsMap = map[string]bool{
 // sqlMacrosMap — Diasoft макросы (M_*), которые не должны считаться ссылками на столбцы.
 var sqlMacrosMap = map[string]bool{
 	"m_forceorder": true, "m_forceorder_nospool": true, "m_forceorder_fast": true,
-	"m_forceorder_wo_loopjoin": true,
-	"m_keepplan":               true,
-	"m_with_rowlock":           true, "m_p_with_rowlock": true,
+	"m_forceorder_wo_loopjoin": true, "m_forceorder_wo_loopjoin_nospool": true,
+	"m_keepplan":     true,
+	"m_with_rowlock": true, "m_p_with_rowlock": true,
 	"m_delete_ptable":            true,
 	"m_delete_ptable_spid_index": true,
 	"m_delete_ptable_index":      true,

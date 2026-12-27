@@ -1526,8 +1526,15 @@ func hasConditionEnded(lower string) bool {
 		return true
 	}
 
-	// Макросы завершения запроса и блоков в Diasoft 5NT.
-	for _, macro := range []string{"m_forceorder", "m_forceorder_nospool", "m_forceorder_fast", "m_forceorder_wo_loopjoin", "m_keepplan", "m_isolat"} {
+	// Макросы завершения запроса и блоков в Diasoft 5NT. Список force-order
+	// макросов берётся из единого источника forceOrderMacros (types.go), чтобы
+	// новый макрос семейства не терялся в отдельном литеральном перечне.
+	for _, macro := range forceOrderMacrosLower {
+		if findKeywordPosition(lower, macro) >= 0 {
+			return true
+		}
+	}
+	for _, macro := range []string{"m_keepplan", "m_isolat"} {
 		if findKeywordPosition(lower, macro) >= 0 {
 			return true
 		}

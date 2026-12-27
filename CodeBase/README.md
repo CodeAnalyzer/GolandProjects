@@ -1293,7 +1293,7 @@ codebase review --files list.txt --json
 - `indexWrong` — неправильное использование индекса (проверка SPID для p-таблиц)
 - `updateOnlyVar` — `UPDATE` только переменных без обновления полей таблицы
 - `pTableSpid` — отсутствие условия по `SPID` для p-таблицы
-- `forceOrder2Tbl` — запрос с 2+ таблицами без `M_FORCEORDER`
+- `forceOrder2Tbl` — запрос с 2+ таблицами без force-order макроса (`M_FORCEORDER`, `M_FORCEORDER_NOSPOOL`, `M_FORCEORDER_FAST`, `M_FORCEORDER_WO_LOOPJOIN`, `M_FORCEORDER_WO_LOOPJOIN_NOSPOOL`; любой из них в тексте оператора, включая UNION, подавляет finding)
 - `saveTran` — использование `SAVE TRAN/TRANSACTION`
 - `useDrop` — использование `DROP`/`DROP_CREATE` в теле процедуры
 - `mathOperations` — математические операции в `BETWEEN` и сравнениях (риск overflow)
