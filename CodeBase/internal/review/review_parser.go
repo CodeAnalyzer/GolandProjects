@@ -6,15 +6,16 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	sqlparser "github.com/codebase/internal/parser/sql"
 )
 
 var (
 	// conditionNewStmtRe определяет начало нового SQL-оператора для прерывания условия WHERE/ON/HAVING.
-	conditionNewStmtRe = regexp.MustCompile(`(?i)^\s*(?:select|update|delete|insert)\b`)
+	conditionNewStmtRe = regexp.MustCompile(`(?i)^\s*;?\s*(?:select|update|delete|insert|with)\b`)
 
 	// dmlParserRegexes используются парсерами DML-операторов.
-	reParserUpdateSet    = regexp.MustCompile(`(?is)^update\s+([a-z_#][a-z0-9_#]*)(?:\s+([a-z_][a-z0-9_]*))?\s+set\s+(.+)$`)
-	reParserInsertSelect = regexp.MustCompile(`(?is)insert\s+(?:into\s+)?([a-z_#][a-z0-9_#]*)[^\(]*\((.*?)\)\s*select\s+(.*?)\s+from\s+(.*)$`)
+	reParserUpdateSet    = regexp.MustCompile(`(?is)^update\s+` + sqlparser.QualifiedIdentPrefixPattern + sqlparser.QualifiedIdentLastCapture + `(?:\s+(?:as\s+)?(` + sqlparser.IdentSegmentPattern + `))?\s+set\s+(.+)$`)
 	reParserSelectAssign = regexp.MustCompile(`(?is)^\s*(@[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$`)
 
 	// cursorParserRegexes используются парсерами курсоров.
@@ -29,8 +30,8 @@ var (
 	reParserFetchCursorStart = regexp.MustCompile(`(?is)^\s*(?:__fetch_next__|fetch(?:\s+next)?(?:\s+from)?)\s+[a-z_#][a-z0-9_#]*`)
 
 	// aliasMapRegexes используются при построении map алиасов таблиц.
-	reParserAliasFromJoin        = regexp.MustCompile(`(?is)\b(?:from|join)\s+([a-z_#][a-z0-9_#]*)\s+([a-z_][a-z0-9_]*)`)
-	reParserAliasFromJoinNoAlias = regexp.MustCompile(`(?is)\b(?:from|join)\s+([a-z_#][a-z0-9_#]*)(?:\s|$)`)
+	reParserAliasFromJoin        = regexp.MustCompile(`(?is)\b(?:from|join)\s+(` + sqlparser.IdentSegmentPattern + `(?:\s*\.\s*` + sqlparser.IdentSegmentPattern + `)*)(?:\s+(?:as\s+)?(` + sqlparser.IdentSegmentPattern + `))?`)
+	reParserAliasFromJoinNoAlias = regexp.MustCompile(`(?is)\b(?:from|join)\s+(` + sqlparser.IdentSegmentPattern + `(?:\s*\.\s*` + sqlparser.IdentSegmentPattern + `)*)(?:\s|$)`)
 
 	// statementBoundaryRegexes используются в hasStatementEnded.
 	// Курсорные open/fetch/close/deallocate и макро-литералы Diasoft
@@ -54,12 +55,12 @@ var (
 	reParserCommentSingleLineC   = regexp.MustCompile(`//[^\n]*`)
 	reParserCommentSingleLineSQL = regexp.MustCompile(`--[^\n]*`)
 	reParserCommentBlock         = regexp.MustCompile(`(?s)/\*.*?\*/`)
-	reParserQualifiedRef         = regexp.MustCompile(`(?i)\b[a-z_][a-z0-9_]*[ \t]*\.[ \t]*[a-z_][a-z0-9_]*\b`)
+	reParserQualifiedRef         = regexp.MustCompile(`(?i)(?:` + sqlparser.IdentSegmentPattern + `)[ \t]*\.[ \t]*(?:` + sqlparser.IdentSegmentPattern + `)`)
 	reParserAtVar                = regexp.MustCompile(`(?i)@@?[a-z_][a-z0-9_]*`)
 	reParserStringLiteral        = regexp.MustCompile(`'[^']*'`)
 	reParserNumberLiteral        = regexp.MustCompile(`\b\d+(\.\d+)?\b`)
 	reParserIndexMacro           = regexp.MustCompile(`(?i)\bM_\w+_INDEX\s*\([^)]*\)`)
-	reParserIdentifier           = regexp.MustCompile(`(?i)\b([a-z_][a-z0-9_]*)\b`)
+	reParserIdentifier           = regexp.MustCompile(`(?i)(` + sqlparser.IdentSegmentPattern + `)`)
 	reParserTopN                 = regexp.MustCompile(`(?i)^\s*top\s+\d+\s+`)
 	// reParserSelectTopPrefix распознаёт ведущий модификатор TOP с необязательными
 	// PERCENT / WITH TIES и выражением в скобках (@n). Используется при снятии
@@ -90,13 +91,20 @@ func parseUpdateSetStatement(queryText string) (updateSetStatement, bool) {
 	if text == "" {
 		return updateSetStatement{}, false
 	}
+	pre := parseCTEPreamble(text)
+	if pre.HasCTE {
+		text = strings.TrimSpace(pre.Rest)
+		if text == "" {
+			return updateSetStatement{}, false
+		}
+	}
 	m := reParserUpdateSet.FindStringSubmatch(text)
 	if len(m) != 4 {
 		return updateSetStatement{}, false
 	}
 
-	targetTable := strings.TrimSpace(m[1])
-	targetAlias := strings.TrimSpace(m[2])
+	targetTable := normalizeQualifiedPreserve(m[1])
+	targetAlias := normalizeQualifiedPreserve(m[2])
 	remainder := strings.TrimSpace(m[3])
 	if targetTable == "" || remainder == "" {
 		return updateSetStatement{}, false
@@ -175,28 +183,175 @@ func findTopLevelKeywordPosition(text string, keyword string) int {
 	return -1
 }
 
+// insertHead — разобранная шапка INSERT: цель, явный список колонок (если
+// есть) и позиция хвоста (SELECT/VALUES/...).
+type insertHead struct {
+	Target     string
+	Columns    []string
+	HasColumns bool
+	TailPos    int
+}
+
+// parseInsertHead разбирает INSERT [INTO] target [hint...] [(cols)].
+// Хинты WITH (...) и макро-хинты M_* пропускаются; группа скобок после них
+// считается списком колонок. M_WITH_ROWLOCK(cols) трактуется как список
+// колонок внутри макро-хинта (историческая форма Diasoft).
+func parseInsertHead(text string, insertPos int) (insertHead, bool) {
+	var result insertHead
+	if insertPos < 0 || insertPos+len("insert") > len(text) {
+		return result, false
+	}
+	p := insertPos + len("insert")
+	p = skipSQLWSAndComments(text, p)
+	if keywordAtFold(text, p, "into") {
+		p = skipSQLWSAndComments(text, p+len("into"))
+	}
+	rawTarget, targetEnd, ok := readQualifiedSQLIdentifierAt(text, p)
+	if !ok {
+		return result, false
+	}
+	result.Target = normalizeQualifiedPreserve(rawTarget)
+	if result.Target == "" {
+		return result, false
+	}
+	p = skipSQLWSAndComments(text, targetEnd)
+
+	for p < len(text) {
+		if keywordAtFold(text, p, "with") {
+			q := skipSQLWSAndComments(text, p+len("with"))
+			if q < len(text) && text[q] == '(' {
+				end, closed := skipBalancedParens(text, q)
+				if !closed {
+					return result, false
+				}
+				p = skipSQLWSAndComments(text, end)
+				continue
+			}
+			break
+		}
+		if (text[p] == 'm' || text[p] == 'M') && p+1 < len(text) && text[p+1] == '_' {
+			rawMacro, macroEnd, _, macroOK := readSQLIdentifierAt(text, p)
+			if macroOK {
+				lowerMacro := strings.ToLower(rawMacro)
+				q := skipSQLWSAndComments(text, macroEnd)
+				if lowerMacro == "m_with_rowlock" && q < len(text) && text[q] == '(' {
+					end, closed := skipBalancedParens(text, q)
+					if !closed {
+						return result, false
+					}
+					cols := splitTopLevelCSV(text[q+1 : end-1])
+					normalized := make([]string, 0, len(cols))
+					for _, col := range cols {
+						if n := normalizeQualifiedPreserve(col); n != "" {
+							normalized = append(normalized, n)
+						}
+					}
+					result.Columns = normalized
+					result.HasColumns = len(normalized) > 0
+					p = skipSQLWSAndComments(text, end)
+					break
+				}
+				if strings.HasSuffix(lowerMacro, "_index") && q < len(text) && text[q] == '(' {
+					end, closed := skipBalancedParens(text, q)
+					if !closed {
+						return result, false
+					}
+					p = skipSQLWSAndComments(text, end)
+					continue
+				}
+				p = q
+				continue
+			}
+		}
+		if text[p] == '(' {
+			end, closed := skipBalancedParens(text, p)
+			if !closed {
+				break
+			}
+			cols := splitTopLevelCSV(text[p+1 : end-1])
+			normalized := make([]string, 0, len(cols))
+			for _, col := range cols {
+				if n := normalizeQualifiedPreserve(col); n != "" {
+					normalized = append(normalized, n)
+				}
+			}
+			result.Columns = normalized
+			result.HasColumns = len(normalized) > 0
+			p = skipSQLWSAndComments(text, end)
+			break
+		}
+		break
+	}
+	result.TailPos = skipSQLWSAndComments(text, p)
+	return result, true
+}
+
+// parseInsertValuesStatement разбирает однострочный INSERT ... (cols) VALUES (...)
+// с поддержкой квотированных имён и хинтов WITH (...).
+func parseInsertValuesStatement(text string) (string, []string, []string, bool) {
+	lower := strings.ToLower(text)
+	insertPos := findKeywordPosition(lower, "insert")
+	if insertPos < 0 {
+		return "", nil, nil, false
+	}
+	head, ok := parseInsertHead(text, insertPos)
+	if !ok || !head.HasColumns || len(head.Columns) == 0 {
+		return "", nil, nil, false
+	}
+	tail := text[head.TailPos:]
+	if !hasPrefixFold(strings.TrimSpace(tail), "values") {
+		return "", nil, nil, false
+	}
+	p := skipSQLWSAndComments(tail, len("values"))
+	if p >= len(tail) || tail[p] != '(' {
+		return "", nil, nil, false
+	}
+	end, closed := skipBalancedParens(tail, p)
+	if !closed {
+		return "", nil, nil, false
+	}
+	values := splitTopLevelCSV(tail[p+1 : end-1])
+	return head.Target, head.Columns, values, true
+}
+
 func parseInsertSelectStatement(queryText string) (insertSelectStatement, bool) {
 	text := strings.TrimSpace(queryText)
 	if text == "" {
 		return insertSelectStatement{}, false
 	}
-	m := reParserInsertSelect.FindStringSubmatch(text)
-	if len(m) != 5 {
+	pre := parseCTEPreamble(text)
+	if pre.HasCTE {
+		text = strings.TrimSpace(pre.Rest)
+		if text == "" {
+			return insertSelectStatement{}, false
+		}
+	}
+	lower := strings.ToLower(text)
+	insertPos := findKeywordPosition(lower, "insert")
+	if insertPos != 0 {
 		return insertSelectStatement{}, false
 	}
-
-	targetTable := strings.TrimSpace(m[1])
-	columns := splitTopLevelCSV(m[2])
-	selectExpressions := splitTopLevelCSV(m[3])
-	if targetTable == "" || len(columns) == 0 || len(selectExpressions) == 0 {
+	head, ok := parseInsertHead(text, insertPos)
+	if !ok || !head.HasColumns || len(head.Columns) == 0 {
 		return insertSelectStatement{}, false
 	}
-
+	tail := strings.TrimSpace(text[head.TailPos:])
+	if !hasPrefixFold(tail, "select") {
+		return insertSelectStatement{}, false
+	}
+	fromPos := findTopLevelKeywordPosition(tail, "from")
+	if fromPos < 0 {
+		return insertSelectStatement{}, false
+	}
+	selectExpressions := splitTopLevelCSV(strings.TrimSpace(tail[len("select"):fromPos]))
+	if len(selectExpressions) == 0 {
+		return insertSelectStatement{}, false
+	}
 	return insertSelectStatement{
-		TargetTable:       targetTable,
-		TargetColumns:     columns,
+		TargetTable:       head.Target,
+		TargetColumns:     head.Columns,
 		SelectExpressions: selectExpressions,
-		FromClause:        strings.TrimSpace(m[4]),
+		FromClause:        strings.TrimSpace(tail[fromPos:]),
 	}, true
 }
 
@@ -204,6 +359,13 @@ func parseSelectAssignStatement(queryText string) (selectAssignStatement, bool) 
 	text := strings.TrimSpace(queryText)
 	if text == "" {
 		return selectAssignStatement{}, false
+	}
+	pre := parseCTEPreamble(text)
+	if pre.HasCTE {
+		text = strings.TrimSpace(pre.Rest)
+		if text == "" {
+			return selectAssignStatement{}, false
+		}
 	}
 	lower := strings.ToLower(text)
 	if !strings.HasPrefix(lower, "select") {
@@ -404,11 +566,13 @@ func parseCursorDeclarations(content string) []cursorDeclaration {
 		// позиционных окон и name-set. Правила, сравнивающие аритмету,
 		// пропускают декларации с пустыми SelectExpressions (арность неизвестна).
 		selectStmt, _ := parseSelectSourceStatement(queryText)
+		cteTables := resolveCTEBaseTables(parseCTEPreamble(queryText))
 
 		result = append(result, cursorDeclaration{
 			CursorName:        cursorName,
 			SelectExpressions: selectStmt.SelectExpressions,
 			FromClause:        selectStmt.FromClause,
+			CTETables:         cteTables,
 			Line:              declLine,
 		})
 	}
@@ -577,6 +741,13 @@ func parseSelectSourceStatement(queryText string) (insertSelectStatement, bool) 
 	if text == "" {
 		return insertSelectStatement{}, false
 	}
+	pre := parseCTEPreamble(text)
+	if pre.HasCTE {
+		text = strings.TrimSpace(pre.Rest)
+		if text == "" {
+			return insertSelectStatement{}, false
+		}
+	}
 	lower := strings.ToLower(text)
 	if !strings.HasPrefix(lower, "select") {
 		return insertSelectStatement{}, false
@@ -710,40 +881,121 @@ func isWordBoundary(value string, index int) bool {
 	return true
 }
 
+func isAliasNoise(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "\"") {
+		return false // квотированный идентификатор не отбрасываем как ключевое слово
+	}
+	lower := strings.ToLower(trimmed)
+	if sqlKeywordsMap[lower] {
+		return true
+	}
+	if strings.HasPrefix(lower, "m_") || strings.HasPrefix(lower, "__") {
+		return true
+	}
+	switch lower {
+	case "nolock", "rowlock", "tablock", "tablockx", "updlock", "holdlock", "readpast",
+		"forceseek", "noexpand", "index", "with", "where", "group", "order", "having",
+		"union", "except", "intersect", "on", "using", "inner", "left", "right", "full",
+		"cross", "outer", "join", "from":
+		return true
+	}
+	return false
+}
+
 func parseAliasMap(fromClause string) map[string]string {
 	result := make(map[string]string)
 	if strings.TrimSpace(fromClause) == "" {
 		return result
 	}
-	// Сначала ищем table alias (с алиасом)
-	matches := reParserAliasFromJoin.FindAllStringSubmatch(fromClause, -1)
-	for _, m := range matches {
-		if len(m) < 3 {
+	scan := maskSQLComments(fromClause)
+	for i := 0; i < len(scan); i++ {
+		kwLen := 0
+		if isWordBoundary(scan, i-1) {
+			if keywordAtFold(scan, i, "from") {
+				kwLen = len("from")
+			} else if keywordAtFold(scan, i, "join") {
+				kwLen = len("join")
+			}
+		}
+		if kwLen == 0 {
 			continue
 		}
-		tableName := strings.TrimSpace(m[1])
-		aliasName := strings.TrimSpace(m[2])
-		if tableName == "" || aliasName == "" {
+		p := skipSQLWSAndComments(fromClause, i+kwLen)
+		rawTable, end, ok := readQualifiedSQLIdentifierAt(fromClause, p)
+		if !ok {
 			continue
 		}
-		result[strings.ToLower(aliasName)] = tableName
-		result[strings.ToLower(tableName)] = tableName
-	}
-	// Также ищем таблицы без алиаса: from/join table (без второго слова-алиаса)
-	noAliasMatches := reParserAliasFromJoinNoAlias.FindAllStringSubmatch(fromClause, -1)
-	for _, m := range noAliasMatches {
-		if len(m) < 2 {
+		tableName := normalizeQualifiedPreserve(rawTable)
+		if tableName == "" || strings.HasPrefix(tableName, "@") {
 			continue
 		}
-		tableName := strings.TrimSpace(m[1])
-		if tableName == "" {
-			continue
+		tableKey := strings.ToLower(tableName)
+		result[tableKey] = tableName
+		if alias := parseAliasAfterTable(fromClause, end); alias != "" {
+			result[strings.ToLower(alias)] = tableName
 		}
-		if _, exists := result[strings.ToLower(tableName)]; !exists {
-			result[strings.ToLower(tableName)] = tableName
-		}
+		i = end - 1
 	}
 	return result
+}
+
+// parseAliasAfterTable читает необязательный алиас таблицы после её имени,
+// пропуская комментарии, хинты WITH (...) и макросы M_* (в т.ч. с аргументами).
+func parseAliasAfterTable(text string, pos int) string {
+	p := skipSQLWSAndComments(text, pos)
+	if keywordAtFold(text, p, "as") {
+		p = skipSQLWSAndComments(text, p+len("as"))
+		raw, _, quoted, ok := readSQLIdentifierAt(text, p)
+		if ok && (quoted || !isAliasNoise(raw)) {
+			return normalizeQualifiedPreserve(raw)
+		}
+		return ""
+	}
+	for p < len(text) {
+		p = skipSQLWSAndComments(text, p)
+		raw, end, quoted, ok := readSQLIdentifierAt(text, p)
+		if !ok {
+			return ""
+		}
+		if quoted || !isAliasNoise(raw) {
+			return normalizeQualifiedPreserve(raw)
+		}
+		lowerRaw := strings.ToLower(raw)
+		if isAliasBoundaryKeyword(lowerRaw) {
+			return ""
+		}
+		if !strings.HasPrefix(lowerRaw, "m_") && !strings.HasPrefix(lowerRaw, "__") {
+			switch lowerRaw {
+			case "with", "nolock", "rowlock", "tablock", "tablockx", "updlock", "holdlock",
+				"readpast", "forceseek", "noexpand", "index":
+			default:
+				return ""
+			}
+		}
+		p = end
+		q := skipSQLWSAndComments(text, p)
+		if q < len(text) && text[q] == '(' {
+			if closeIdx, closed := skipBalancedParens(text, q); closed {
+				p = closeIdx
+			}
+		}
+	}
+	return ""
+}
+
+func isAliasBoundaryKeyword(lower string) bool {
+	switch lower {
+	case "from", "join", "inner", "left", "right", "full", "cross", "outer", "on",
+		"where", "group", "order", "having", "union", "except", "intersect", "using",
+		"option", "select", "insert", "update", "delete", "merge", "end", "begin",
+		"apply", "pivot", "unpivot", "tablesample", "for", "set", "output":
+		return true
+	}
+	return false
 }
 
 func normalizeAssignmentTargetColumn(target string, stmt updateSetStatement) string {
@@ -751,19 +1003,19 @@ func normalizeAssignmentTargetColumn(target string, stmt updateSetStatement) str
 	if clean == "" {
 		return ""
 	}
-	clean = strings.Trim(clean, "[]\"")
-	if dotIdx := strings.LastIndex(clean, "."); dotIdx > 0 {
-		prefix := strings.TrimSpace(clean[:dotIdx])
-		column := strings.TrimSpace(clean[dotIdx+1:])
-		prefixLower := strings.ToLower(strings.Trim(prefix, "[]\""))
-		tableLower := strings.ToLower(stmt.TargetTable)
-		aliasLower := strings.ToLower(stmt.TargetAlias)
+	segments := sqlparser.SplitQualifiedIdentifier(clean)
+	if len(segments) >= 2 {
+		prefix := segments[len(segments)-2]
+		column := segments[len(segments)-1]
+		prefixLower := strings.ToLower(prefix)
+		tableLower := normalizeIdentifier(stmt.TargetTable)
+		aliasLower := normalizeIdentifier(stmt.TargetAlias)
 		if prefixLower == tableLower || (aliasLower != "" && prefixLower == aliasLower) {
-			return strings.Trim(column, "[]\"")
+			return column
 		}
 		return ""
 	}
-	return clean
+	return sqlparser.NormalizeIdentifier(clean)
 }
 
 type macroDefinition struct {
@@ -1375,6 +1627,9 @@ func hasFromClauseEnded(lowerLine string) bool {
 // isNewSQLStatement проверяет, начинается ли строка с нового SQL оператора (не INSERT)
 func isNewSQLStatement(line string) bool {
 	trimmed := strings.TrimSpace(strings.ToLower(line))
+	if isCTEPreambleStart(trimmed) || startsWithCTEPreambleHeader(trimmed) {
+		return true
+	}
 	// Ключевые слова начала операторов (кроме INSERT который мы уже обрабатываем)
 	keywords := []string{"if", "exec", "execute", "select", "update", "delete", "begin", "end", "return", "goto", "while", "declare", "fetch", "close", "open", "commit", "rollback"}
 	for _, kw := range keywords {
@@ -1423,16 +1678,39 @@ func hasStatementEnded(lower string, stmtBuffer []string) bool {
 	// граница слова проходит и по нему); `@@FETCH_STATUS`/`__FETCH_STATUS__` сами
 	// по себе не матчатся (за FETCH идёт word-символ, `\b` не проходит), маска
 	// дополнительно поглощает @-переменные целиком (см. D1)
+	trimmed := strings.TrimSpace(lower)
+	joined := strings.Join(stmtBuffer, " ")
+	if isCTEPreambleInProgress(joined) {
+		return false
+	}
 	if reParserStmtBoundary.MatchString(reParserAtVar.ReplaceAllString(maskSingleQuotedStringContent(lower), "@")) {
 		return true
 	}
-	trimmed := strings.TrimSpace(lower)
+	pre := parseCTEPreamble(joined)
+	currentStmt := joined
+	if pre.HasCTE {
+		// Если предыдущие строки уже содержали полную CTE-преамбулу и её
+		// основной оператор ещё не начинался, текущая строка — первая строка
+		// основного оператора; она не завершает оператор сама по себе.
+		if len(stmtBuffer) > 1 {
+			prevJoined := strings.Join(stmtBuffer[:len(stmtBuffer)-1], " ")
+			prevPre := parseCTEPreamble(prevJoined)
+			if prevPre.HasCTE && strings.TrimSpace(prevPre.Rest) == "" {
+				return false
+			}
+		}
+		currentStmt = pre.Rest
+		if strings.TrimSpace(currentStmt) == "" {
+			return false
+		}
+	}
+	currentLower := strings.ToLower(currentStmt)
+
 	if reParserStmtEnd.MatchString(trimmed) {
-		currentStmt := strings.ToLower(strings.Join(stmtBuffer, " "))
-		if strings.Contains(currentStmt, "update") && strings.Contains(currentStmt, " set ") {
-			hasCase := strings.Contains(currentStmt, " case") || strings.Contains(currentStmt, " case ")
-			hasFrom := strings.Contains(currentStmt, " from ")
-			hasWhere := strings.Contains(currentStmt, " where ")
+		if strings.Contains(currentLower, "update") && strings.Contains(currentLower, " set ") {
+			hasCase := strings.Contains(currentLower, " case") || strings.Contains(currentLower, " case ")
+			hasFrom := strings.Contains(currentLower, " from ")
+			hasWhere := strings.Contains(currentLower, " where ")
 			if hasCase && !hasFrom && !hasWhere {
 				return false
 			}
@@ -1442,12 +1720,12 @@ func hasStatementEnded(lower string, stmtBuffer []string) bool {
 		// Standalone END без блоковых конструкций в буфере — тоже END CASE
 		trimmedLower := strings.ToLower(strings.TrimSpace(trimmed))
 		isStandaloneEnd := trimmedLower == "end" || strings.HasPrefix(trimmedLower, "end;") || strings.HasPrefix(trimmedLower, "end --")
-		if strings.Contains(currentStmt, " case") {
+		if strings.Contains(currentLower, " case") {
 			if !isStandaloneEnd {
 				return false
 			}
 			// Standalone END: если в буфере нет BEGIN/IF/WHILE/DECLARE — это END CASE
-			hasBlock := reParserBlockBegin.MatchString(currentStmt)
+			hasBlock := reParserBlockBegin.MatchString(currentLower)
 			if !hasBlock {
 				return false
 			}
@@ -1456,8 +1734,8 @@ func hasStatementEnded(lower string, stmtBuffer []string) bool {
 		return true
 	}
 
-	// Если начинается новый DML оператор (select/update/delete/insert), проверяем нужно ли разрывать предыдущий
-	if !conditionNewStmtRe.MatchString(lower) {
+	// Если начинается новый DML/CTE оператор, проверяем нужно ли разрывать предыдущий
+	if !lineStartsNewStatement(lower) {
 		return false
 	}
 
@@ -1465,10 +1743,6 @@ func hasStatementEnded(lower string, stmtBuffer []string) bool {
 	if len(stmtBuffer) == 0 {
 		return false
 	}
-
-	// Собираем текущий буфер в одну строку для анализа
-	currentStmt := strings.Join(stmtBuffer, " ")
-	currentLower := strings.ToLower(currentStmt)
 
 	// INSERT может продолжаться SELECT - не разрываем
 	if strings.Contains(currentLower, "insert") && !strings.Contains(currentLower, "from") {
@@ -1549,7 +1823,7 @@ func hasConditionEnded(lower string) bool {
 
 	// Новый SQL-оператор начинается — условие закончилось.
 	// Исключение: UNION SELECT не разрывает условие (обрабатывается вызывающей стороной при необходимости).
-	return conditionNewStmtRe.MatchString(lower)
+	return lineStartsNewStatement(lower)
 }
 
 // hasJoinCondition проверяет наличие ON условия
@@ -1932,8 +2206,21 @@ func splitStatementsWithOffsets(text string) []stmtWithOffset {
 			}
 		}
 		if depth == 0 && i > 0 {
+			if keywordMatchAt(lower, i, "with") && isCharWordBoundary(lower[i-1]) && isCTEPreambleStart(masked[i:]) {
+				seg := strings.TrimSpace(masked[startIdx:i])
+				if seg != "" && strings.TrimSpace(strings.Trim(seg, ";")) != "" {
+					result = append(result, stmtWithOffset{stmt: seg, offset: startIdx})
+				}
+				startIdx = i
+				continue
+			}
 			if keywordMatchAt(lower, i, "select") || keywordMatchAt(lower, i, "update") || keywordMatchAt(lower, i, "delete") {
 				if i > 0 && isCharWordBoundary(lower[i-1]) {
+					// Основной оператор сразу после CTE-преамбулы — часть того же
+					// оператора, не отрываем преамбулу.
+					if isOnlyCTEPreamble(masked[startIdx:i]) {
+						continue
+					}
 					if startIdx < i {
 						stmt := strings.TrimSpace(masked[startIdx:i])
 						if stmt != "" {
@@ -2028,9 +2315,25 @@ func splitStatementsForHintType(text string) []statementRange {
 
 		// Если на нулевом уровне и встречаем новое ключевое слово SELECT/UPDATE/DELETE
 		if depth == 0 && i > 0 {
+			if keywordMatchAt(lower, i, "with") && isCharWordBoundary(lower[i-1]) && isCTEPreambleStart(text[i:]) {
+				seg := strings.TrimSpace(text[startIdx:i])
+				if seg != "" && strings.TrimSpace(strings.Trim(seg, ";")) != "" {
+					statements = append(statements, statementRange{Text: seg, StartPos: startIdx})
+				}
+				startIdx = i
+				currentStartsWithInsert = false
+				continue
+			}
+			if keywordMatchAt(lower, i, "insert") && isOnlyCTEPreamble(text[startIdx:i]) {
+				currentStartsWithInsert = true
+			}
 			if keywordMatchAt(lower, i, "select") || keywordMatchAt(lower, i, "update") || keywordMatchAt(lower, i, "delete") {
 				// Проверяем, что это не часть другого слова
 				if i > 0 && isCharWordBoundary(lower[i-1]) {
+					// Основной оператор сразу после CTE-преамбулы не отрываем.
+					if isOnlyCTEPreamble(text[startIdx:i]) {
+						continue
+					}
 					// Для INSERT...SELECT не разрываем на внутреннем SELECT
 					if currentStartsWithInsert && keywordMatchAt(lower, i, "select") {
 						continue
@@ -2160,30 +2463,11 @@ func parseVarDeclaration(item string) (string, string, string) {
 }
 
 func extractInsertTableName(text string, pos int) string {
-	lower := toLowerASCIIPreservingLen(text)
-	j := pos + len("insert")
-	for j < len(lower) && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r') {
-		j++
-	}
-	if keywordMatchAt(lower, j, "into") {
-		j += len("into")
-		for j < len(lower) && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r') {
-			j++
-		}
-	}
-	start := j
-	for j < len(lower) && (isWordChar(lower[j]) || lower[j] == '.' || lower[j] == '[' || lower[j] == ']' || lower[j] == '#') {
-		j++
-	}
-	if start >= j || start >= len(lower) {
+	head, ok := parseInsertHead(text, pos)
+	if !ok {
 		return ""
 	}
-	// Не должно начинаться с символов, не допустимых для имени таблицы
-	if !(isWordChar(lower[start]) || lower[start] == '#' || lower[start] == '[') {
-		return ""
-	}
-	tableName := strings.TrimSpace(text[start:j])
-	return tableName
+	return head.Target
 }
 
 func findInsertWithoutColumns(text string) []int {
@@ -2196,7 +2480,6 @@ func findInsertWithoutColumns(text string) []int {
 	for i := 0; i < len(lower); i++ {
 		ch := lower[i]
 
-		// Пропускаем блочные комментарии /* ... */
 		if inBlockComment {
 			if ch == '*' && i+1 < len(lower) && lower[i+1] == '/' {
 				inBlockComment = false
@@ -2209,7 +2492,6 @@ func findInsertWithoutColumns(text string) []int {
 			i++
 			continue
 		}
-		// Пропускаем строчные комментарии -- ...
 		if ch == '-' && i+1 < len(lower) && lower[i+1] == '-' {
 			for i < len(lower) && lower[i] != '\n' {
 				i++
@@ -2240,125 +2522,20 @@ func findInsertWithoutColumns(text string) []int {
 		}
 
 		if keywordMatchAt(lower, i, "insert") {
-			j := i + len("insert")
-			// пропускаем whitespace
-			for j < len(lower) && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r') {
-				j++
-			}
-			// опционально пропускаем INTO
-			if keywordMatchAt(lower, j, "into") {
-				j += len("into")
-				for j < len(lower) && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r') {
-					j++
-				}
-			}
-			// пропускаем имя таблицы (слово, точка, квадратные скобки, #)
-			for j < len(lower) && (isWordChar(lower[j]) || lower[j] == '.' || lower[j] == '[' || lower[j] == ']' || lower[j] == '#') {
-				j++
-			}
-			// пропускаем whitespace
-			for j < len(lower) && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r') {
-				j++
-			}
-			// пропускаем макросы M_* (возможно со скобками)
-			macroHadParens := false
-			for {
-				macroStart := j
-				if j < len(lower) && lower[j] == 'm' && j+1 < len(lower) && lower[j+1] == '_' {
-					for j < len(lower) && (isWordChar(lower[j]) || lower[j] == '_') {
-						j++
-					}
-					if j < len(lower) && lower[j] == '(' {
-						macroName := lower[macroStart:j]
-						if !strings.HasSuffix(macroName, "_index") {
-							macroHadParens = true
-						}
-						j++
-						macroDepth := 1
-						macroString := false
-						for j < len(lower) && macroDepth > 0 {
-							c := lower[j]
-							if c == '\'' {
-								if j+1 < len(lower) && lower[j+1] == '\'' {
-									j += 2
-									continue
-								}
-								macroString = !macroString
-								j++
-								continue
-							}
-							if macroString {
-								j++
-								continue
-							}
-							switch c {
-							case '(':
-								macroDepth++
-							case ')':
-								macroDepth--
-							}
-							j++
-						}
-					}
-					for j < len(lower) && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r') {
-						j++
-					}
-					if macroStart == j {
-						break
-					}
-				} else {
-					break
-				}
-			}
-
-			// Если найден макрос со скобками (например M_WITH_ROWLOCK(col1, col2)),
-			// колонки перечислены внутри макроса — не reporting
-			if macroHadParens {
-				i = j
-				continue
-			}
-
-			// Пропускаем whitespace, строчные и блочные комментарии перед (
-			for {
-				for j < len(lower) && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r') {
-					j++
-				}
-				if j+1 < len(lower) && lower[j] == '-' && lower[j+1] == '-' {
-					for j < len(lower) && lower[j] != '\n' {
-						j++
-					}
-					continue
-				}
-				if j+1 < len(lower) && lower[j] == '/' && lower[j+1] == '*' {
-					j += 2
-					for j < len(lower) {
-						if lower[j] == '*' && j+1 < len(lower) && lower[j+1] == '/' {
-							j += 2
-							break
-						}
-						j++
-					}
-					// Незакрытый /*: j доходит до конца текста, следующий
-					// токен не распознается — finding сохраняется (fail-safe)
-					continue
-				}
-				break
-			}
-
-			if j < len(lower) && lower[j] == '(' {
-				i = j
-				continue
-			}
-			if keywordMatchAt(lower, j, "values") || keywordMatchAt(lower, j, "select") ||
-				keywordMatchAt(lower, j, "exec") || keywordMatchAt(lower, j, "execute") ||
-				keywordMatchAt(lower, j, "default") {
+			head, ok := parseInsertHead(lower, i)
+			if !ok {
 				positions = append(positions, i)
-				i = j
+				i += len("insert") - 1
 				continue
 			}
-			// Не распознали следующий токен — тоже finding
-			positions = append(positions, i)
-			i = j
+			if !head.HasColumns {
+				positions = append(positions, i)
+			}
+			next := head.TailPos
+			if next <= i {
+				next = i + len("insert")
+			}
+			i = next - 1
 		}
 	}
 	return positions
@@ -2366,6 +2543,7 @@ func findInsertWithoutColumns(text string) []int {
 
 func extractSetColumns(stmt string) []string {
 	columns := make([]string, 0)
+	stmt = stripCTEPreambleText(stmt)
 	lower := strings.ToLower(stmt)
 
 	setIdx := findKeywordPosition(lower, "set")
@@ -2398,9 +2576,10 @@ func extractSetColumns(stmt string) []string {
 			continue
 		}
 		leftPart := strings.TrimSpace(assignment[:eqIdx])
-		leftPart = normalizeIdentifier(leftPart)
-		if idx := strings.LastIndex(leftPart, "."); idx >= 0 {
-			leftPart = leftPart[idx+1:]
+		if segs := sqlparser.SplitQualifiedIdentifier(leftPart); len(segs) > 0 {
+			leftPart = normalizeIdentifier(segs[len(segs)-1])
+		} else {
+			leftPart = normalizeIdentifier(leftPart)
 		}
 		if leftPart != "" && !strings.HasPrefix(leftPart, "@") {
 			columns = append(columns, leftPart)
@@ -2527,21 +2706,20 @@ func findAllUnqualifiedColumnRefs(expr string) []string {
 	result := make([]string, 0, len(matches))
 	seen := make(map[string]bool)
 	for _, m := range matches {
-		name := strings.ToLower(m[1])
-		if sqlKeywordsMap[name] {
+		raw := strings.TrimSpace(m[1])
+		name := normalizeIdentifier(raw)
+		if name == "" {
 			continue
 		}
-		if sqlFunctionsMap[name] {
-			continue
-		}
-		if sqlDataTypesMap[name] {
+		quoted := strings.HasPrefix(raw, "[") || strings.HasPrefix(raw, "\"")
+		if !quoted && (sqlKeywordsMap[name] || sqlFunctionsMap[name] || sqlDataTypesMap[name]) {
 			continue
 		}
 		if seen[name] {
 			continue
 		}
 		seen[name] = true
-		result = append(result, m[1])
+		result = append(result, sqlparser.NormalizeIdentifier(raw))
 	}
 	return result
 }
@@ -2679,6 +2857,14 @@ func isValueEndByte(c byte) bool {
 // на верхнем уровне (глубина скобок = 0). Это предотвращает захват кода
 // из последующих операторов, когда парсер объединяет несколько операторов в один фрагмент.
 func truncateAtStatementBoundary(expr string) string {
+	// CTE-преамбула содержит SELECT/UPDATE/DELETE внутри скобок и собственный
+	// основной оператор после них: сначала обрабатываем хвост после преамбулы,
+	// чтобы не обрезать оператор на границе main DML.
+	if pre := parseCTEPreamble(expr); pre.HasCTE && pre.RestOffset > 0 && pre.RestOffset <= len(expr) {
+		rest := expr[pre.RestOffset:]
+		cut := truncateAtStatementBoundary(rest)
+		return expr[:pre.RestOffset] + cut
+	}
 	lower := strings.ToLower(expr)
 	isUpdate := strings.HasPrefix(lower, "update")
 	boundaries := []string{"end", "else", "begin", "insert", "select", "update",
@@ -2844,7 +3030,7 @@ func extractOnClauses(queryText string) []string {
 
 // skipStringLiteral пропускает строковый литерал, начинающийся с кавычки в
 // позиции i, и возвращает индекс закрывающей кавычки. Для незакрытого литерала
-// возвращает len(s). Предусловие: s[i] == '\''.
+// возвращает len(s). Предусловие: s[i] — символ одинарной кавычки.
 func skipStringLiteral(s string, i int) int {
 	i++
 	for i < len(s) && s[i] != '\'' {
@@ -3546,10 +3732,10 @@ func extractFuncColumnRefs(expr string) []funcColumnRef {
 			var colName string
 			var colAlias string
 			if colMatch[2] != "" {
-				colName = colMatch[2]
-				colAlias = colMatch[1]
+				colName = sqlparser.NormalizeIdentifier(colMatch[2])
+				colAlias = sqlparser.NormalizeIdentifier(colMatch[1])
 			} else {
-				colName = colMatch[1]
+				colName = sqlparser.NormalizeIdentifier(colMatch[1])
 			}
 			// Пропускаем ключевые слова и функции
 			lowerCol := strings.ToLower(colName)

@@ -3,6 +3,8 @@ package review
 import (
 	"regexp"
 	"strings"
+
+	sqlparser "github.com/codebase/internal/parser/sql"
 )
 
 type RuleID string
@@ -176,10 +178,10 @@ var nullComparisonInRe = regexp.MustCompile(`(?i)\bin\s*\([^)]*\bnull\b[^)]*\)`)
 // modifyOutProcInsertRe, modifyOutProcUpdateRe, modifyOutProcDeleteRe, modifyOutProcTruncateRe —
 // регулярки для детектирования DML-операторов и цели.
 var (
-	modifyOutProcInsertRe   = regexp.MustCompile(`(?i)^\s*insert\s+(?:into\s+)?([A-Za-z_#][A-Za-z0-9_#]*)`)
-	modifyOutProcUpdateRe   = regexp.MustCompile(`(?i)^\s*update\s+([A-Za-z_#][A-Za-z0-9_#]*)`)
-	modifyOutProcDeleteRe   = regexp.MustCompile(`(?i)^\s*delete\s+(?:from\s+)?([A-Za-z_#][A-Za-z0-9_#]*)`)
-	modifyOutProcTruncateRe = regexp.MustCompile(`(?i)^\s*truncate\s+table\s+([A-Za-z_#][A-Za-z0-9_#]*)`)
+	modifyOutProcInsertRe   = regexp.MustCompile(`(?i)^\s*insert\s+(?:into\s+)?((?:` + sqlparser.IdentSegmentPattern + `)(?:\s*\.\s*` + sqlparser.IdentSegmentPattern + `)*)`)
+	modifyOutProcUpdateRe   = regexp.MustCompile(`(?i)^\s*update\s+((?:` + sqlparser.IdentSegmentPattern + `)(?:\s*\.\s*` + sqlparser.IdentSegmentPattern + `)*)`)
+	modifyOutProcDeleteRe   = regexp.MustCompile(`(?i)^\s*delete\s+(?:from\s+)?((?:` + sqlparser.IdentSegmentPattern + `)(?:\s*\.\s*` + sqlparser.IdentSegmentPattern + `)*)`)
+	modifyOutProcTruncateRe = regexp.MustCompile(`(?i)^\s*truncate\s+table\s+((?:` + sqlparser.IdentSegmentPattern + `)(?:\s*\.\s*` + sqlparser.IdentSegmentPattern + `)*)`)
 )
 
 // sqlKeywordsMap — ключевые слова SQL, которые не должны считаться ссылками на столбцы.
@@ -409,6 +411,8 @@ type cursorDeclaration struct {
 	CursorName        string
 	SelectExpressions []string
 	FromClause        string
+	// CTETables — CTE-имена из преамбулы WITH запроса курсора (имя -> источник).
+	CTETables map[string]string
 	// Line — номер строки DECLARE/__DECLARE_CURSOR__ (1-based) в expanded-тексте;
 	// при переобъявлении курсора каждая жизнь сопоставляется по позиции.
 	Line int

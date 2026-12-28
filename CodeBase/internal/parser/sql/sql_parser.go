@@ -18,26 +18,26 @@ var (
 	procEndRe          = regexp.MustCompile(`(?i)(?:__END_PROCEDURE__|X_ANYMODE)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)`)
 	procDeclRe         = regexp.MustCompile(`(?i)create\s+(?:procedure|proc)\s+(?:[A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*)+)*([A-Za-z_][A-Za-z0-9_]*)`)
 	procCreateRe       = regexp.MustCompile(`(?i)API_CREATE_PROC\s*\(([A-Za-z_][A-Za-z0-9_]*)\)`)
-	createTableRe      = regexp.MustCompile(`(?i)\bcreate\s+(?:(?:global\s+)?temp(?:orary)?\s+|unlogged\s+)*table\s+(?:[A-Za-z_#][A-Za-z0-9_#]*(?:\s*\.\s*)+)*([A-Za-z_#][A-Za-z0-9_#]*)`)
-	alterTableAddRe    = regexp.MustCompile(`(?i)^\s*alter\s+table\s+(?:[A-Za-z_#][A-Za-z0-9_#]*(?:\s*\.\s*)+)*([A-Za-z_#][A-Za-z0-9_#]*)\s+add\s+(.+?)\s*$`)
-	createIndexRe      = regexp.MustCompile(`(?i)^\s*create\s+(unique\s+)?index\s+([A-Za-z_#][A-Za-z0-9_#]*)\s+on\s+(?:[A-Za-z_#][A-Za-z0-9_#]*(?:\s*\.\s*)+)*([A-Za-z_#][A-Za-z0-9_#]*)\s*\(([^\)]*)\)`)
-	createIndexStartRe = regexp.MustCompile(`(?i)^\s*create\s+(unique\s+)?index\s+([A-Za-z_#][A-Za-z0-9_#]*)\b(.*)$`)
-	createIndexOnRe    = regexp.MustCompile(`(?i)^\s*on\s+(?:[A-Za-z_#][A-Za-z0-9_#]*(?:\s*\.\s*)+)*([A-Za-z_#][A-Za-z0-9_#]*)\b(.*)$`)
+	createTableRe      = regexp.MustCompile(`(?i)\bcreate\s+(?:(?:global\s+)?temp(?:orary)?\s+|unlogged\s+)*table\s+` + QualifiedIdentPrefixPattern + QualifiedIdentLastCapture)
+	alterTableAddRe    = regexp.MustCompile(`(?i)^\s*alter\s+table\s+` + QualifiedIdentPrefixPattern + `(` + IdentSegmentPattern + `)\s+add\s+(.+?)\s*$`)
+	createIndexRe      = regexp.MustCompile(`(?i)^\s*create\s+(unique\s+)?index\s+(` + IdentSegmentPattern + `)\s+on\s+` + QualifiedIdentPrefixPattern + QualifiedIdentLastCapture + `\s*\(([^\)]*)\)`)
+	createIndexStartRe = regexp.MustCompile(`(?i)^\s*create\s+(unique\s+)?index\s+(` + IdentSegmentPattern + `)(.*)$`)
+	createIndexOnRe    = regexp.MustCompile(`(?i)^\s*on\s+` + QualifiedIdentPrefixPattern + QualifiedIdentLastCapture + `(.*)$`)
 	mAddFieldRe        = regexp.MustCompile(`(?i)\bM_ADD_FIELD\s*\(\s*'([^']+)'\s*,\s*'([^']+)'\s*\)`)
 	mCreateIndexRe     = regexp.MustCompile(`(?i)\bM_CRT_INDEX\s*\(\s*'([^']*)'\s*,\s*'([^']+)'\s*,\s*'([^']+)'\s*,\s*'([^']*)'\s*\)`)
-	selectIntoRe       = regexp.MustCompile(`(?i)\bselect\b.*\binto\s+(?:[A-Za-z_#][A-Za-z0-9_#]*(?:\s*\.\s*)+)*([A-Za-z_#][A-Za-z0-9_#]*)`)
-	selectIntoTableRe  = regexp.MustCompile(`(?i)\binto\s+([A-Za-z_#][A-Za-z0-9_#]*)`)
-	insertTableRe      = regexp.MustCompile(`(?i)^\s*insert\s+(?:into\s+)?(?:[A-Za-z_#][A-Za-z0-9_#]*(?:\s*\.\s*)+)*([A-Za-z_#][A-Za-z0-9_#]*)\b`)
-	deleteTableRe      = regexp.MustCompile(`(?i)^\s*delete\s+(?:[A-Za-z_#][A-Za-z0-9_#]*(?:\s*\.\s*)+)*([A-Za-z_#][A-Za-z0-9_#]*)\b`)
+	selectIntoRe       = regexp.MustCompile(`(?i)\bselect\b.*\binto\s+` + QualifiedIdentPrefixPattern + QualifiedIdentLastCapture)
+	selectIntoTableRe  = regexp.MustCompile(`(?i)\binto\s+` + QualifiedIdentPrefixPattern + QualifiedIdentLastCapture)
+	insertTableRe      = regexp.MustCompile(`(?i)^\s*insert\s+(?:into\s+)?` + QualifiedIdentPrefixPattern + QualifiedIdentLastCapture)
+	deleteTableRe      = regexp.MustCompile(`(?i)^\s*delete\s+(?:from\s+)?` + QualifiedIdentPrefixPattern + QualifiedIdentLastCapture)
 	deletePTableRe     = regexp.MustCompile(`(?i)\bM_DELETE_PTABLE(?:_INDEX)?\s*\(\s*([A-Za-z_#][A-Za-z0-9_#]*)\s*(?:,\s*[A-Za-z_#][A-Za-z0-9_#]*)?\)`)
 	logTableRe         = regexp.MustCompile(`(?i)\bM_LOG_TABLE\s*\(\s*([A-Za-z_#][A-Za-z0-9_#]*)\s*\)`)
 	selectTempRe       = regexp.MustCompile(`(?i)\bSELECT_TEMP\s*\(\s*([A-Za-z_#][A-Za-z0-9_#]*)\s*\)`)
-	tableNameRe        = regexp.MustCompile(`(?i)\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:[A-Za-z_#][A-Za-z0-9_#]*(?:\s*\.\s*)+)*([A-Za-z_#][A-Za-z0-9_#]*)`)
-	continuedTableRe   = regexp.MustCompile(`^\s*,?\s*(?:[A-Za-z_#][A-Za-z0-9_#]*(?:\s*\.\s*)+)*([A-Za-z_#][A-Za-z0-9_#]*)\b`)
-	tableAliasRe       = regexp.MustCompile(`(?i)\b(?:FROM|JOIN|UPDATE)\s+(?:[A-Za-z_#][A-Za-z0-9_#]*(?:\s*\.\s*)+)*([A-Za-z_#][A-Za-z0-9_#]*)\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*)\b`)
-	columnNameRe       = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)`)
-	insertColumnsRe    = regexp.MustCompile(`(?i)^\s*insert\s+(?:into\s+)?[A-Za-z_#][A-Za-z0-9_#]*\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*\s*\)`)
-	updateColumnsRe    = regexp.MustCompile(`(?i)^\s*update\s+[A-Za-z_#][A-Za-z0-9_#]*\s+set\s+([A-Za-z_][A-Za-z0-9_]*\s*=\s*[^,]+(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*[^,]+)*)`)
+	tableNameRe        = regexp.MustCompile(`(?i)\b(?:FROM|JOIN|INTO|UPDATE)\s+` + QualifiedIdentPrefixPattern + QualifiedIdentLastCapture)
+	continuedTableRe   = regexp.MustCompile(`^\s*,?\s*` + QualifiedIdentPrefixPattern + QualifiedIdentLastCapture)
+	tableAliasRe       = regexp.MustCompile(`(?i)\b(?:FROM|JOIN|UPDATE)\s+` + QualifiedIdentPrefixPattern + `(` + IdentSegmentPattern + `)\s+(?:AS\s+)?(` + IdentSegmentPattern + `)`)
+	columnNameRe       = regexp.MustCompile(`(` + IdentSegmentPattern + `)\s*\.\s*(` + IdentSegmentPattern + `)`)
+	insertColumnsRe    = regexp.MustCompile(`(?i)^\s*insert\s+(?:into\s+)?` + QualifiedIdentPrefixPattern + `(` + IdentSegmentPattern + `)\s*\(\s*(` + IdentSegmentPattern + `)(?:\s*,\s*` + IdentSegmentPattern + `)*\s*\)`)
+	updateColumnsRe    = regexp.MustCompile(`(?i)^\s*update\s+` + QualifiedIdentPrefixPattern + `(` + IdentSegmentPattern + `)\s+set\s+(` + IdentSegmentPattern + `\s*=\s*[^,]+(?:\s*,\s*` + IdentSegmentPattern + `\s*=\s*[^,]+)*)`)
 	varDeclRe          = regexp.MustCompile(`(?i)@([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)`)
 	procParamRe        = regexp.MustCompile(`@([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?)\s*(?:=\s*([^,\s]+))?`)
 	execRe             = regexp.MustCompile(`(?i)\bexec(?:ute)?\s+(?:@\w+\s*=\s*)?(?:\[?[A-Za-z_][A-Za-z0-9_]*\]?\.)?(\[?[A-Za-z_][A-Za-z0-9_]*\]?)`)
@@ -48,6 +48,7 @@ var (
 	includeRe          = regexp.MustCompile(`(?i)#include\s*[<"]([^>"]+)[>"]`)
 	defineRe           = regexp.MustCompile(`(?i)^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.*)$`)
 	emptyDefineRe      = regexp.MustCompile(`(?i)^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\s*$`)
+	paramMacroDefineRe = regexp.MustCompile(`(?i)^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(.*?)\s*$`)
 	macroDefineRe      = regexp.MustCompile(`(?i)^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s+(.+)$`)
 	emptyMacroDefineRe = regexp.MustCompile(`(?i)^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*$`)
 	constDefineRe      = regexp.MustCompile(`(?i)^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\s+([+-]?\d+)$`)
@@ -56,13 +57,12 @@ var (
 	pTableRe           = regexp.MustCompile(`(?i)\b(pAPI_[A-Za-z_][A-Za-z0-9_]*)`)
 	tempTableRe        = regexp.MustCompile(`(?i)\b#[A-Za-z_][A-Za-z0-9_]*`)
 
-	// helperRegexes используются при извлечении имен столбцов и SET-колонок UPDATE.
-	asAliasRe = regexp.MustCompile(`(?i)\bas\s+([A-Za-z_#][A-Za-z0-9_#]*)\s*$`)
 	// Аккумуляция SET-части UPDATE-стейтмента: колонки присваиваний → sql_columns
-	updateSetTargetRe = regexp.MustCompile(`(?i)^\s*update\s+(?:[A-Za-z_#][A-Za-z0-9_#]*(?:\s*\.\s*)+)*([A-Za-z_#][A-Za-z0-9_#]*)`)
+	updateSetTargetRe = regexp.MustCompile(`(?i)^\s*update\s+` + QualifiedIdentPrefixPattern + QualifiedIdentLastCapture)
 	setKeywordRe      = regexp.MustCompile(`(?i)\bset\b`)
 	setClausePrefixRe = regexp.MustCompile(`(?i)^\s*set\b\s*(.*)$`)
 	stmtStartRe       = regexp.MustCompile(`(?i)^\s*(select|insert|delete|if|while|begin|exec|execute|declare|return)\b`)
+	asAliasRe         = regexp.MustCompile(`(?i)\bas\s+(` + IdentSegmentPattern + `)\s*$`)
 	// Хинт-макросы Diasoft — ВСЕ ВЕРХНИМ РЕГИСТРОМ (M_FORCEORDER, M_KEEPPLAN,
 	// M_ISOLAT, ...); регистр-независимость не используем: lowercase m_table —
 	// легитимная мем-таблица FA (design D3)
@@ -115,6 +115,7 @@ type Parser struct {
 	includeRe          *regexp.Regexp
 	defineRe           *regexp.Regexp
 	emptyDefineRe      *regexp.Regexp
+	paramMacroDefineRe *regexp.Regexp
 	macroDefineRe      *regexp.Regexp
 	emptyMacroDefineRe *regexp.Regexp
 	constDefineRe      *regexp.Regexp
@@ -319,12 +320,12 @@ func inferSelectColumnName(expr string) string {
 	}
 
 	if matches := asAliasRe.FindStringSubmatch(expr); matches != nil {
-		return strings.TrimSpace(matches[1])
+		return NormalizeIdentifier(strings.TrimSpace(matches[1]))
 	}
 
 	parts := strings.Fields(expr)
 	if len(parts) >= 2 {
-		candidate := strings.Trim(parts[len(parts)-1], "[]`\",()")
+		candidate := NormalizeIdentifier(strings.Trim(parts[len(parts)-1], ",()"))
 		if candidate != "" && !isSQLKeyword(candidate) {
 			return candidate
 		}
@@ -332,7 +333,7 @@ func inferSelectColumnName(expr string) string {
 
 	if dotIdx := strings.LastIndex(expr, "."); dotIdx >= 0 && dotIdx+1 < len(expr) {
 		candidate := strings.TrimSpace(expr[dotIdx+1:])
-		candidate = strings.Trim(candidate, "[]`\",()")
+		candidate = NormalizeIdentifier(strings.Trim(candidate, ",()"))
 		if candidate != "" && !isSQLKeyword(candidate) {
 			return candidate
 		}
@@ -404,25 +405,16 @@ func findTopLevelIntoClause(text string) (string, string, bool) {
 		if j >= len(runes) {
 			continue
 		}
-		if !((runes[j] >= 'A' && runes[j] <= 'Z') || (runes[j] >= 'a' && runes[j] <= 'z') || runes[j] == '_' || runes[j] == '#') {
+		rawName, endIdx, ok := scanQualifiedIdentifierRunes(runes, j)
+		if !ok {
 			continue
 		}
-
-		start := j
-		for j < len(runes) {
-			ch := runes[j]
-			if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '#' {
-				j++
-				continue
-			}
-			break
-		}
-
+		tableName := NormalizeQualifiedIdentifier(rawName)
 		projection := strings.TrimSpace(string(runes[:i]))
-		tableName := strings.TrimSpace(string(runes[start:j]))
 		if projection == "" || tableName == "" {
 			continue
 		}
+		_ = endIdx
 		return projection, tableName, true
 	}
 
@@ -451,23 +443,105 @@ func findStandaloneIntoTableName(text string) (string, bool) {
 	if j >= len(runes) {
 		return "", false
 	}
-	if !((runes[j] >= 'A' && runes[j] <= 'Z') || (runes[j] >= 'a' && runes[j] <= 'z') || runes[j] == '_' || runes[j] == '#') {
+	rawName, _, ok := scanQualifiedIdentifierRunes(runes, j)
+	if !ok {
 		return "", false
 	}
-	start := j
-	for j < len(runes) {
-		ch := runes[j]
-		if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '#' {
-			j++
-			continue
-		}
-		break
-	}
-	tableName := strings.TrimSpace(string(runes[start:j]))
+	tableName := NormalizeQualifiedIdentifier(rawName)
 	if tableName == "" {
 		return "", false
 	}
 	return tableName, true
+}
+
+// scanQualifiedIdentifierRunes разбирает квалифицированное имя (включая
+// [quoted]/"quoted" сегменты) начиная с позиции start. Возвращает сырой текст
+// (с пробелами/точками/кавычками) и позицию после имени.
+func scanQualifiedIdentifierRunes(runes []rune, start int) (string, int, bool) {
+	if start < 0 || start >= len(runes) {
+		return "", start, false
+	}
+	i := start
+	end := start
+	segments := 0
+	for i < len(runes) {
+		segStart := i
+		ch := runes[i]
+		switch {
+		case ch == '[':
+			i++
+			closed := false
+			for i < len(runes) {
+				if runes[i] == ']' {
+					if i+1 < len(runes) && runes[i+1] == ']' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", start, false
+			}
+		case ch == '"':
+			i++
+			closed := false
+			for i < len(runes) {
+				if runes[i] == '"' {
+					if i+1 < len(runes) && runes[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", start, false
+			}
+		case (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_' || ch == '#':
+			i++
+			for i < len(runes) {
+				c := runes[i]
+				if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '#' {
+					i++
+					continue
+				}
+				break
+			}
+		default:
+			if segments == 0 {
+				return "", start, false
+			}
+			return string(runes[start:end]), end, true
+		}
+		if i <= segStart {
+			return "", start, false
+		}
+		segments++
+		end = i
+		dotPos := i
+		for dotPos < len(runes) && (runes[dotPos] == ' ' || runes[dotPos] == '\t') {
+			dotPos++
+		}
+		if dotPos < len(runes) && runes[dotPos] == '.' {
+			i = dotPos + 1
+			for i < len(runes) && (runes[i] == ' ' || runes[i] == '\t') {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	if segments == 0 {
+		return "", start, false
+	}
+	return string(runes[start:end]), end, true
 }
 
 func isSQLKeyword(word string) bool {
@@ -567,6 +641,7 @@ func NewParser() *Parser {
 		includeRe:          includeRe,
 		defineRe:           defineRe,
 		emptyDefineRe:      emptyDefineRe,
+		paramMacroDefineRe: paramMacroDefineRe,
 		macroDefineRe:      macroDefineRe,
 		emptyMacroDefineRe: emptyMacroDefineRe,
 		constDefineRe:      constDefineRe,
@@ -606,6 +681,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 	}
 
 	lines := strings.Split(content, "\n")
+	blockComments := newBlockCommentIndex(content)
 	scanner := bufio.NewScanner(strings.NewReader(content))
 
 	var (
@@ -696,6 +772,8 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		})
 	}
 	appendIndexDefinition := func(tableName, indexName, indexFields, indexType, definitionKind string, isUnique bool, currentLine int) {
+		tableName = NormalizeIdentifier(strings.TrimSpace(tableName))
+		indexName = NormalizeIdentifier(strings.TrimSpace(indexName))
 		normalizedFields := normalizeIndexFields(indexFields)
 		result.IndexDefinitions = append(result.IndexDefinitions, &model.SQLIndexDefinition{
 			TableName:      tableName,
@@ -717,8 +795,9 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		}
 	}
 	flushSelectIntoProjection := func(tableName string, currentLine int) {
+		tableName = NormalizeQualifiedIdentifier(strings.TrimSpace(tableName))
 		projection := strings.TrimSpace(selectIntoProjection.String())
-		if projection == "" || strings.TrimSpace(tableName) == "" {
+		if projection == "" || tableName == "" {
 			collectingSelectInto = false
 			selectIntoProjection.Reset()
 			return
@@ -767,7 +846,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				if onMatch == nil {
 					break
 				}
-				createIndexTableName = strings.TrimSpace(onMatch[1])
+				createIndexTableName = NormalizeIdentifier(strings.TrimSpace(onMatch[1]))
 				remaining = strings.TrimSpace(onMatch[2])
 				continue
 			}
@@ -801,7 +880,103 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 	}
 
 	tableContexts := make(map[string]string) // table -> context (select, insert, update, delete)
-	tableAliases := make(map[string]string)  // alias -> real table name
+	tableAliases := make(map[string]string)  // alias -> real table name (или cteAliasMarker)
+	cteState := newCTEScopeState()
+	isCTEName := func(raw string) bool {
+		return cteState.IsCTE(raw)
+	}
+	// guardAgainstStringOrComment проверяет, что позиция не находится внутри
+	// строкового литерала / комментария; используется для извлечения таблиц.
+	// Маска строки (литералы + inline-комментарий + блочные комментарии из
+	// однократно построенного blockCommentIndex) считается один раз на строку,
+	// поэтому число совпадений не влияет на объём сканирования файла.
+	var guardMask []byte
+	guardMaskLine := 0
+	isInsideLiteralOrComment := func(lineText string, pos int, currentLine int) bool {
+		if pos < 0 || pos >= len(lineText) {
+			return false
+		}
+		if guardMaskLine == currentLine && len(guardMask) == len(lineText) {
+			return guardMask[pos] != 0
+		}
+		guardMaskLine = currentLine
+		if cap(guardMask) < len(lineText) {
+			guardMask = make([]byte, len(lineText))
+		} else {
+			guardMask = guardMask[:len(lineText)]
+			for i := range guardMask {
+				guardMask[i] = 0
+			}
+		}
+		inString := false
+		for i := 0; i < len(lineText); i++ {
+			if lineText[i] == '\'' {
+				if inString && i+1 < len(lineText) && lineText[i+1] == '\'' {
+					guardMask[i] = 1
+					guardMask[i+1] = 1
+					i++
+					continue
+				}
+				if inString {
+					guardMask[i] = 1
+				}
+				inString = !inString
+				continue
+			}
+			if inString {
+				guardMask[i] = 1
+				continue
+			}
+			if lineText[i] == '-' && i+1 < len(lineText) && lineText[i+1] == '-' {
+				for j := i; j < len(lineText); j++ {
+					guardMask[j] = 1
+				}
+				break
+			}
+		}
+		if absStart, ok := blockComments.lineStart(currentLine); ok {
+			absEnd := absStart + len(lineText)
+			lo, hi := 0, len(blockComments.ranges)
+			for lo < hi {
+				mid := lo + (hi-lo)/2
+				if blockComments.ranges[mid].end <= absStart {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			for j := lo; j < len(blockComments.ranges); j++ {
+				r := blockComments.ranges[j]
+				if r.start >= absEnd {
+					break
+				}
+				start, end := r.start, r.end
+				if start < absStart {
+					start = absStart
+				}
+				if end > absEnd {
+					end = absEnd
+				}
+				for p := start; p < end; p++ {
+					guardMask[p-absStart] = 1
+				}
+			}
+		}
+		return guardMask[pos] != 0
+	}
+	normalizeTableRef := func(raw string) (string, bool) {
+		quoted := IsQuotedIdentifier(raw)
+		return NormalizeIdentifier(raw), quoted
+	}
+	isValidTableName := func(name string, quoted bool) bool {
+		if name == "" {
+			return false
+		}
+		if !quoted && p.isKeyword(name) {
+			return false
+		}
+		return !p.isIgnoredTableName(name)
+	}
 	// Таблицы текущего стейтмента (lowercase), сбрасываются в
 	// resetStatementState: пары «schema.table» в pending-колонках
 	// пропускаются и на строках-продолжениях, где таблица уже не
@@ -811,6 +986,9 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		for _, pending := range pendingColumns {
 			tableName := pending.TableAlias
 			if realTableName, ok := tableAliases[strings.ToLower(tableName)]; ok {
+				if realTableName == cteAliasMarker {
+					continue
+				}
 				tableName = realTableName
 			}
 			result.Columns = append(result.Columns, &model.SQLColumn{
@@ -888,9 +1066,8 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 	// Инициализация структур для отслеживания контекстов на весь файл
 	fileSeenContexts := make(map[string]bool) // fileSeenContexts[contextKey] где contextKey = tableName_context_position
 	var inMultiStatement bool                 // Флаг для многострочных операторов типа INSERT...SELECT
-	var inInsertFields bool                   // Флаг для сбора полей INSERT
-	var insertFieldsBuffer []string           // Буфер для полей из нескольких строк
 	var caseDepth int                         // Глубина CASE-выражения (для отличия else/end внутри CASE от control-flow)
+	insertFields := newInsertFieldsState()
 
 	// Вспомогательная функция для проверки что контекст еще не использовался для таблицы
 	// с учетом позиции (чтобы разрешать повторные упоминания в разных частях кода)
@@ -923,12 +1100,16 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				if eq <= 0 {
 					continue
 				}
-				field := strings.TrimSpace(assignment[:eq])
-				if !sqlColumnIdentRe.MatchString(field) {
+				fieldRaw := strings.TrimSpace(assignment[:eq])
+				quotedField := IsQuotedIdentifier(fieldRaw)
+				field := NormalizeIdentifier(fieldRaw)
+				if field == "" || (!quotedField && !sqlColumnIdentRe.MatchString(field)) {
 					continue
 				}
 				colNumber := 0
-				if idx := strings.Index(strings.ToLower(part.rawLine), strings.ToLower(field)); idx >= 0 {
+				if idx := strings.Index(strings.ToLower(part.rawLine), strings.ToLower(fieldRaw)); idx >= 0 {
+					colNumber = idx + 1
+				} else if idx := strings.Index(strings.ToLower(part.rawLine), strings.ToLower(field)); idx >= 0 {
 					colNumber = idx + 1
 				}
 				result.Columns = append(result.Columns, &model.SQLColumn{
@@ -952,9 +1133,9 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 	resetStatementState := func() {
 		flushPendingColumns()
 		inFromTableList = false
-		inInsertFields = false
-		insertFieldsBuffer = nil
+		insertFields.reset()
 		caseDepth = 0
+		cteState.reset()
 		if !inMultiStatement {
 			tableContexts["current"] = ""
 		}
@@ -1075,32 +1256,63 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 			}
 		}
 
+		// CTE-scope: обновляем состояние преамбулы и, если основной оператор
+		// начинается в середине строки (например, `) update ...` или
+		// однострочный `;with c as (...) select ...`), работаем с суффиксом
+		// строки начиная с основного оператора.
+		mainOp, mainOpPos := "", 0
+		if !strings.HasPrefix(trimmed, "#") {
+			mainOp, mainOpPos = cteState.ProcessLine(line)
+		}
+		anchoredLine := line
+		anchoredOffset := 0
+		if mainOpPos > 0 && mainOpPos < len(line) {
+			anchoredLine = line[mainOpPos:]
+			anchoredOffset = mainOpPos
+		}
+		anchoredTrimmed := strings.TrimSpace(anchoredLine)
+		emitInsertColumns := func(target string, cols []string, ln, colNumber int) {
+			for _, col := range cols {
+				result.Columns = append(result.Columns, &model.SQLColumn{
+					TableName:  target,
+					ColumnName: col,
+					LineNumber: ln,
+					ColNumber:  colNumber,
+				})
+			}
+		}
+
 		// Аккумуляция SET-части UPDATE-стейтмента: LHS-идентификаторы присваиваний
 		// попадают в result.Columns (sql_columns), а не в sql_tables (design D5)
-		if m := updateSetTargetRe.FindStringSubmatch(trimmed); m != nil {
+		if m := updateSetTargetRe.FindStringSubmatch(anchoredTrimmed); m != nil {
 			flushUpdateSetColumns()
-			updateSetTarget = m[1]
+			target, quoted := normalizeTableRef(m[1])
+			if isValidTableName(target, quoted) && !isCTEName(target) {
+				updateSetTarget = target
+			} else {
+				updateSetTarget = ""
+			}
 			updateSetParts = nil
-			if loc := setKeywordRe.FindStringIndex(trimmed); loc != nil {
-				inUpdateSet = appendUpdateSetPart(trimmed[loc[1]:], trimmed)
+			if loc := setKeywordRe.FindStringIndex(anchoredTrimmed); loc != nil {
+				inUpdateSet = appendUpdateSetPart(anchoredTrimmed[loc[1]:], anchoredTrimmed)
 				if !inUpdateSet {
 					flushUpdateSetColumns()
 				}
 			} else {
 				updateSetPending = true
 			}
-		} else if updateSetPending && setClausePrefixRe.MatchString(trimmed) {
+		} else if updateSetPending && setClausePrefixRe.MatchString(anchoredTrimmed) {
 			updateSetPending = false
-			inUpdateSet = appendUpdateSetPart(setClausePrefixRe.FindStringSubmatch(trimmed)[1], trimmed)
+			inUpdateSet = appendUpdateSetPart(setClausePrefixRe.FindStringSubmatch(anchoredTrimmed)[1], anchoredTrimmed)
 			if !inUpdateSet {
 				flushUpdateSetColumns()
 			}
 		} else if inUpdateSet {
-			if stmtStartRe.MatchString(trimmed) {
+			if stmtStartRe.MatchString(anchoredTrimmed) {
 				// Начался новый стейтмент — SET-часть завершена
 				flushUpdateSetColumns()
 			} else {
-				inUpdateSet = appendUpdateSetPart(trimmed, trimmed)
+				inUpdateSet = appendUpdateSetPart(anchoredTrimmed, anchoredTrimmed)
 				if !inUpdateSet {
 					flushUpdateSetColumns()
 				}
@@ -1110,12 +1322,12 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 			flushUpdateSetColumns()
 		}
 
-		if p.selectRe.MatchString(trimmed) {
-			lowerTrimmed := strings.ToLower(trimmed)
+		if p.selectRe.MatchString(anchoredTrimmed) {
+			lowerTrimmed := strings.ToLower(anchoredTrimmed)
 			selectKeywordIndex := strings.Index(lowerTrimmed, "select")
-			remainder := strings.TrimSpace(trimmed)
+			remainder := strings.TrimSpace(anchoredTrimmed)
 			if selectKeywordIndex >= 0 {
-				remainder = strings.TrimSpace(trimmed[selectKeywordIndex+len("select"):])
+				remainder = strings.TrimSpace(anchoredTrimmed[selectKeywordIndex+len("select"):])
 			}
 			if strings.TrimSpace(remainder) != "" && !strings.HasPrefix(strings.TrimSpace(remainder), "@") {
 				collectingSelectInto = true
@@ -1125,8 +1337,8 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		}
 
 		if collectingSelectInto {
-			candidate := strings.TrimSpace(trimmed)
-			if !p.selectRe.MatchString(trimmed) && startsWithAnyCI(trimmed, "insert", "update", "delete", "exec", "execute", "truncate", "declare", "set", "if", "begin", "profile_time", "grant", "x_anymode", "go") {
+			candidate := strings.TrimSpace(anchoredTrimmed)
+			if !p.selectRe.MatchString(anchoredTrimmed) && startsWithAnyCI(anchoredTrimmed, "insert", "update", "delete", "exec", "execute", "truncate", "declare", "set", "if", "begin", "profile_time", "grant", "x_anymode", "go") {
 				collectingSelectInto = false
 				selectIntoProjection.Reset()
 				continue
@@ -1147,8 +1359,8 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				flushSelectIntoProjection(strings.TrimSpace(tableName), lineNum)
 			} else if tableName, ok := findStandaloneIntoTableName(candidate); ok {
 				flushSelectIntoProjection(strings.TrimSpace(tableName), lineNum)
-			} else if !p.selectRe.MatchString(trimmed) {
-				if startsWithAnyCI(trimmed, "from", "join", "where", "group", "order", "union", "go") {
+			} else if !p.selectRe.MatchString(anchoredTrimmed) {
+				if startsWithAnyCI(anchoredTrimmed, "from", "join", "where", "group", "order", "union", "go") {
 					if topLevelParenDepth(selectIntoProjection.String()) == 0 {
 						collectingSelectInto = false
 						selectIntoProjection.Reset()
@@ -1179,6 +1391,23 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		}
 
 		// Проверяем #define
+		if matches := p.paramMacroDefineRe.FindStringSubmatch(trimmed); matches != nil {
+			flushStatement(lineNum)
+			defineValue := strings.TrimSpace(matches[3])
+			if defineValue == "\\" {
+				defineValue = ""
+			}
+			result.Defines = append(result.Defines, &model.HDefine{
+				DefineName:  matches[1],
+				DefineValue: defineValue,
+				DefineType:  "macro",
+				LineNumber:  lineNum,
+			})
+			if strings.HasSuffix(strings.TrimRight(trimmed, " \t\r"), "\\") {
+				inDefineContinuation = true
+			}
+			continue
+		}
 		if matches := p.macroDefineRe.FindStringSubmatch(trimmed); matches != nil {
 			flushStatement(lineNum)
 			result.Defines = append(result.Defines, &model.HDefine{
@@ -1255,6 +1484,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				resetDescriptionWindow()
 				continue
 			}
+			cteState.reset()
 			flushStatement(lineNum - 1)
 			procName = matches[1]
 			procLineStart = lineNum
@@ -1318,6 +1548,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 			// разделитель между процедурами принадлежит файлу, а не следующей
 			// процедуре (межпроцедурная утечка)
 			resetDescriptionWindow()
+			cteState.reset()
 			flushPendingColumns()
 			flushStatement(lineNum)
 			if inProcedure && currentProc != nil {
@@ -1336,6 +1567,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		// предыдущая закрывается неявно строкой выше (D2, fix-sql-proc-boundary),
 		// инвариант — одна процедура не может поглотить следующую декларацию.
 		if matches := p.procDeclRe.FindStringSubmatch(trimmed); matches != nil {
+			cteState.reset()
 			flushPendingColumns()
 			// Flush выполняется, пока currentProc указывает на закрываемую
 			// процедуру: фрагменты и pending-колонки атрибутируются ей
@@ -1410,7 +1642,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		// (alter table dbo.tX add C int → пара dbo.tX — не колонка tX
 		// таблицы dbo)
 		if matches := p.alterTableAddRe.FindStringSubmatch(trimmed); matches != nil {
-			tableName := strings.TrimSpace(matches[1])
+			tableName, _ := normalizeTableRef(matches[1])
 			stmtSeenTables[strings.ToLower(tableName)] = true
 			definition := strings.TrimSpace(matches[2])
 			// Constraint-семья (CONSTRAINT/PRIMARY KEY/FOREIGN KEY/UNIQUE/CHECK/DEFAULT)
@@ -1422,7 +1654,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 			}
 		}
 		if matches := p.mAddFieldRe.FindStringSubmatch(trimmed); matches != nil {
-			tableName := strings.TrimSpace(matches[1])
+			tableName := NormalizeIdentifier(strings.TrimSpace(matches[1]))
 			definition := strings.TrimSpace(matches[2])
 			appendColumnDefinition(tableName, definition, "macro_add_field", lineNum, 0)
 		}
@@ -1453,8 +1685,8 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		}
 		if matches := p.createIndexRe.FindStringSubmatch(trimmed); matches != nil {
 			isUnique := strings.TrimSpace(matches[1]) != ""
-			indexName := strings.TrimSpace(matches[2])
-			tableName := strings.TrimSpace(matches[3])
+			indexName := NormalizeIdentifier(strings.TrimSpace(matches[2]))
+			tableName := NormalizeIdentifier(strings.TrimSpace(matches[3]))
 			indexFields := strings.TrimSpace(matches[4])
 			indexType := ""
 			if isUnique {
@@ -1466,7 +1698,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		if matches := p.createIndexStartRe.FindStringSubmatch(trimmed); matches != nil {
 			inCreateIndexDefinition = true
 			createIndexIsUnique = strings.TrimSpace(matches[1]) != ""
-			createIndexName = strings.TrimSpace(matches[2])
+			createIndexName = NormalizeIdentifier(strings.TrimSpace(matches[2]))
 			createIndexTableName = ""
 			createIndexFields.Reset()
 			createIndexStartLine = lineNum
@@ -1478,27 +1710,29 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		}
 		if matches := p.mCreateIndexRe.FindStringSubmatch(trimmed); matches != nil {
 			indexType := strings.TrimSpace(matches[1])
-			indexName := strings.TrimSpace(matches[2])
-			tableName := strings.TrimSpace(matches[3])
+			indexName := NormalizeIdentifier(strings.TrimSpace(matches[2]))
+			tableName := NormalizeIdentifier(strings.TrimSpace(matches[3]))
 			indexFields := strings.TrimSpace(matches[4])
 			appendIndexDefinition(tableName, indexName, indexFields, indexType, "macro_create_index", strings.EqualFold(indexType, "UNIQUE"), lineNum)
 		}
 
 		// Определяем контекст запроса
-		if p.selectRe.MatchString(trimmed) {
+		if p.selectRe.MatchString(anchoredTrimmed) {
 			// Если это SELECT внутри INSERT, не меняем контекст
 			if tableContexts["current"] != "insert" {
 				tableContexts["current"] = "select"
 			}
-		} else if p.insertRe.MatchString(trimmed) {
+		} else if p.insertRe.MatchString(anchoredTrimmed) {
 			tableContexts["current"] = "insert"
 			inMultiStatement = true // INSERT может быть многострочным
-		} else if p.updateRe.MatchString(trimmed) {
+		} else if p.updateRe.MatchString(anchoredTrimmed) {
 			tableContexts["current"] = "update"
 			inMultiStatement = true // UPDATE может быть многострочным
-		} else if p.deleteRe.MatchString(trimmed) {
+		} else if p.deleteRe.MatchString(anchoredTrimmed) {
 			tableContexts["current"] = "delete"
 			inMultiStatement = true // DELETE может быть многострочным
+		} else if mainOp == "merge" {
+			tableContexts["current"] = "select"
 		}
 
 		// Ищем имена таблиц
@@ -1513,12 +1747,14 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		}
 
 		if matches := p.createTableRe.FindStringSubmatch(line); matches != nil {
-			tableName := matches[1]
-			if !p.isKeyword(tableName) && !p.isIgnoredTableName(tableName) {
-				colNumber := 0
-				if matchIndexes := p.createTableRe.FindStringSubmatchIndex(line); len(matchIndexes) >= 4 {
-					colNumber = matchIndexes[2] + 1
-				}
+			tableName, quoted := normalizeTableRef(matches[1])
+			matchIndexes := p.createTableRe.FindStringSubmatchIndex(line)
+			colNumber := 0
+			if len(matchIndexes) >= 4 {
+				colNumber = matchIndexes[2] + 1
+			}
+			if isValidTableName(tableName, quoted) && !isCTEName(tableName) &&
+				!isInsideLiteralOrComment(line, matchIndexes[2], lineNum) {
 				result.Tables = append(result.Tables, &model.SQLTable{
 					TableName:   tableName,
 					Context:     "create",
@@ -1530,13 +1766,45 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				currentCreateTableName = tableName
 				currentCreateTableOrder = 0
 				markSeenTable(tableName)
+				// Однострочная форма create table ... (col type, ...).
+				rest := ""
+				if len(matchIndexes) >= 2 && matchIndexes[1] <= len(line) {
+					rest = line[matchIndexes[1]:]
+				}
+				if openIdx := strings.Index(rest, "("); openIdx >= 0 {
+					if closeIdx := strings.LastIndex(rest, ")"); closeIdx > openIdx {
+						body := rest[openIdx+1 : closeIdx]
+						order := 0
+						for _, part := range splitSQLByTopLevelComma(body) {
+							def := strings.TrimSpace(part)
+							if def == "" {
+								continue
+							}
+							upperDef := strings.ToUpper(def)
+							if strings.HasPrefix(upperDef, "CONSTRAINT ") ||
+								strings.HasPrefix(upperDef, "PRIMARY KEY") ||
+								strings.HasPrefix(upperDef, "UNIQUE") ||
+								strings.HasPrefix(upperDef, "FOREIGN KEY") ||
+								strings.HasPrefix(upperDef, "CHECK ") ||
+								strings.HasPrefix(upperDef, "INDEX ") {
+								continue
+							}
+							order++
+							appendColumnDefinition(tableName, def, "create_table", lineNum, order)
+						}
+						inCreateTableDefinition = false
+						currentCreateTableName = ""
+						currentCreateTableOrder = 0
+					}
+				}
 			}
 		}
 		if matches := p.selectIntoRe.FindStringSubmatch(line); matches != nil {
-			tableName := matches[1]
+			tableName, quoted := normalizeTableRef(matches[1])
 			matchIndexes := p.selectIntoRe.FindStringSubmatchIndex(line)
 			sysQualified := len(matchIndexes) >= 4 && isSystemSchemaQualified(line, matchIndexes[0], matchIndexes[2])
-			if !p.isKeyword(tableName) && !sysQualified && isNewContext(tableName, "select") {
+			guarded := len(matchIndexes) >= 4 && isInsideLiteralOrComment(line, matchIndexes[2], lineNum)
+			if isValidTableName(tableName, quoted) && !sysQualified && !guarded && !isCTEName(tableName) && isNewContext(tableName, "select") {
 				colNumber := 0
 				if len(matchIndexes) >= 4 {
 					colNumber = matchIndexes[2] + 1
@@ -1551,14 +1819,16 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				markSeenTable(tableName)
 			}
 		}
-		if matches := p.insertTableRe.FindStringSubmatch(line); matches != nil {
-			tableName := matches[1]
-			matchIndexes := p.insertTableRe.FindStringSubmatchIndex(line)
-			sysQualified := len(matchIndexes) >= 4 && isSystemSchemaQualified(line, matchIndexes[0], matchIndexes[2])
-			if !p.isKeyword(tableName) && !p.isIgnoredTableName(tableName) && !sysQualified && isNewContext(tableName, "insert") {
+		insertStartedThisLine := false
+		if matches := p.insertTableRe.FindStringSubmatch(anchoredLine); matches != nil {
+			tableName, quoted := normalizeTableRef(matches[1])
+			matchIndexes := p.insertTableRe.FindStringSubmatchIndex(anchoredLine)
+			sysQualified := len(matchIndexes) >= 4 && isSystemSchemaQualified(anchoredLine, matchIndexes[0], matchIndexes[2])
+			guarded := len(matchIndexes) >= 4 && isInsideLiteralOrComment(line, anchoredOffset+matchIndexes[2], lineNum)
+			if isValidTableName(tableName, quoted) && !sysQualified && !guarded && !isCTEName(tableName) && isNewContext(tableName, "insert") {
 				colNumber := 0
 				if len(matchIndexes) >= 4 {
-					colNumber = matchIndexes[2] + 1
+					colNumber = matchIndexes[2] + 1 + anchoredOffset
 				}
 				result.Tables = append(result.Tables, &model.SQLTable{
 					TableName:   tableName,
@@ -1568,68 +1838,24 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 					ColNumber:   colNumber,
 				})
 				markSeenTable(tableName)
-
-				// Начинаем сбор полей, если найдена открывающая скобка
-				openParen := strings.Index(line, "(")
-				closeParen := strings.Index(line, ")")
-				if openParen >= 0 {
-					inInsertFields = true
-					insertFieldsBuffer = nil // Очищаем буфер
-					// Извлекаем поля после открывающей скобки в текущей строке
-					fieldsStart := openParen + 1
-					fieldsEnd := len(line)
-					if closeParen >= 0 {
-						fieldsEnd = closeParen
-					}
-					fieldsLine := line[fieldsStart:fieldsEnd]
-					for _, field := range strings.Split(fieldsLine, ",") {
-						field = strings.TrimSpace(field)
-						if field != "" && !strings.Contains(field, "(") && !strings.Contains(field, ")") {
-							insertFieldsBuffer = append(insertFieldsBuffer, field)
-						}
-					}
-				}
-
-				// Если список полей начат ранее и продолжается на следующей строке
-				if inInsertFields && openParen < 0 {
-					fieldsEnd := len(line)
-					closeParen = strings.Index(line, ")")
-					if closeParen >= 0 {
-						fieldsEnd = closeParen
-					}
-					fieldsLine := line[:fieldsEnd]
-					for _, field := range strings.Split(fieldsLine, ",") {
-						field = strings.TrimSpace(field)
-						if field != "" && !strings.Contains(field, "(") && !strings.Contains(field, ")") {
-							insertFieldsBuffer = append(insertFieldsBuffer, field)
-						}
-					}
-				}
-
-				// Проверяем заканчивается ли список полей в этой строке
-				if closeParen >= 0 && inInsertFields {
-					// Добавляем собранные поля в результат
-					for _, field := range insertFieldsBuffer {
-						result.Columns = append(result.Columns, &model.SQLColumn{
-							TableName:  tableName,
-							ColumnName: field,
-							LineNumber: lineNum,
-							ColNumber:  colNumber,
-						})
-					}
-					inInsertFields = false
-					insertFieldsBuffer = nil
+				if len(matchIndexes) >= 2 && matchIndexes[1] <= len(anchoredLine) {
+					insertFields.begin(tableName, anchoredLine[matchIndexes[1]:], lineNum, anchoredOffset+matchIndexes[1]+1, emitInsertColumns)
+					insertStartedThisLine = true
 				}
 			}
 		}
-		if matches := p.deleteTableRe.FindStringSubmatch(line); matches != nil {
-			tableName := matches[1]
-			matchIndexes := p.deleteTableRe.FindStringSubmatchIndex(line)
-			sysQualified := len(matchIndexes) >= 4 && isSystemSchemaQualified(line, matchIndexes[0], matchIndexes[2])
-			if !p.isKeyword(tableName) && !p.isIgnoredTableName(tableName) && !sysQualified && isNewContext(tableName, "delete") {
+		if !insertStartedThisLine {
+			insertFields.continueLine(line, lineNum, emitInsertColumns)
+		}
+		if matches := p.deleteTableRe.FindStringSubmatch(anchoredLine); matches != nil {
+			tableName, quoted := normalizeTableRef(matches[1])
+			matchIndexes := p.deleteTableRe.FindStringSubmatchIndex(anchoredLine)
+			sysQualified := len(matchIndexes) >= 4 && isSystemSchemaQualified(anchoredLine, matchIndexes[0], matchIndexes[2])
+			guarded := len(matchIndexes) >= 4 && isInsideLiteralOrComment(line, anchoredOffset+matchIndexes[2], lineNum)
+			if isValidTableName(tableName, quoted) && !sysQualified && !guarded && !isCTEName(tableName) && isNewContext(tableName, "delete") {
 				colNumber := 0
 				if len(matchIndexes) >= 4 {
-					colNumber = matchIndexes[2] + 1
+					colNumber = matchIndexes[2] + 1 + anchoredOffset
 				}
 				result.Tables = append(result.Tables, &model.SQLTable{
 					TableName:   tableName,
@@ -1692,26 +1918,88 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				markSeenTable(tableName)
 			}
 		}
+		collectAliases := func(aliasText, originalText string, filter func(int) bool) map[string]string {
+			out := make(map[string]string)
+			aliasMatches := p.tableAliasRe.FindAllStringSubmatchIndex(aliasText, -1)
+			for _, aliasIdx := range aliasMatches {
+				if len(aliasIdx) < 6 {
+					continue
+				}
+				if filter != nil && !filter(aliasIdx[0]) {
+					continue
+				}
+				rawAliasTable := aliasText[aliasIdx[2]:aliasIdx[3]]
+				rawAliasName := aliasText[aliasIdx[4]:aliasIdx[5]]
+				if originalText != "" && isInsideLiteralOrComment(originalText, aliasIdx[4], lineNum) {
+					continue
+				}
+				aliasTableName, tableQuoted := normalizeTableRef(rawAliasTable)
+				aliasName, aliasQuoted := normalizeTableRef(rawAliasName)
+				if aliasTableName == "" || aliasName == "" {
+					continue
+				}
+				if !tableQuoted && p.isKeyword(aliasTableName) {
+					continue
+				}
+				if !aliasQuoted && p.isKeyword(aliasName) {
+					continue
+				}
+				if isCTEName(aliasTableName) {
+					out[strings.ToLower(aliasName)] = cteAliasMarker
+				} else {
+					out[strings.ToLower(aliasName)] = aliasTableName
+				}
+			}
+			return out
+		}
+		lineBodyAliases := make(map[string]string)
+		lineMainAliases := make(map[string]string)
+		if mainOpPos > 0 && mainOpPos < len(line) {
+			lineBodyAliases = collectAliases(line, line, func(pos int) bool { return pos < mainOpPos })
+			lineMainAliases = collectAliases(line, line, func(pos int) bool { return pos >= mainOpPos })
+			for k, v := range lineMainAliases {
+				tableAliases[k] = v
+			}
+		} else {
+			for k, v := range collectAliases(line, line, nil) {
+				tableAliases[k] = v
+			}
+		}
 		matchIndexes := p.tableNameRe.FindAllStringSubmatchIndex(line, -1)
 		if matches := p.tableNameRe.FindAllStringSubmatch(line, -1); matches != nil {
 			context := tableContexts["current"]
 			if context == "" {
-				flushPendingColumns()
-				inFromTableList = false
-				continue
+				if cteState.HasNames() {
+					// Тела CTE и строка преамбулы читают таблицы в контексте select.
+					context = "select"
+					tableContexts["current"] = "select"
+				} else {
+					flushPendingColumns()
+					inFromTableList = false
+					continue
+				}
 			}
 			for i, m := range matches {
-				tableName := m[1]
+				rawName := m[1]
+				quoted := IsQuotedIdentifier(rawName)
+				tableName := NormalizeIdentifier(rawName)
 				if lineSeenTables[strings.ToLower(tableName)] {
 					continue
 				}
-				// Пропускаем ключевые слова
-				if p.isKeyword(tableName) || p.isIgnoredTableName(tableName) {
+				// Пропускаем ключевые слова (квотированные не отбрасываются)
+				if !isValidTableName(tableName, quoted) {
 					continue
 				}
 				// Ссылки на системные каталоги (sys./information_schema.) не индексируются
-				if i < len(matchIndexes) && len(matchIndexes[i]) >= 4 &&
-					isSystemSchemaQualified(line, matchIndexes[i][0], matchIndexes[i][2]) {
+				if i < len(matchIndexes) && len(matchIndexes[i]) >= 4 {
+					if isSystemSchemaQualified(line, matchIndexes[i][0], matchIndexes[i][2]) {
+						continue
+					}
+					if isInsideLiteralOrComment(line, matchIndexes[i][2], lineNum) {
+						continue
+					}
+				}
+				if isCTEName(tableName) {
 					continue
 				}
 
@@ -1733,16 +2021,6 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				if i < len(matchIndexes) && len(matchIndexes[i]) >= 4 {
 					colNumber = matchIndexes[i][2] + 1
 				}
-				if aliasMatches := p.tableAliasRe.FindAllStringSubmatch(line, -1); aliasMatches != nil {
-					for _, aliasMatch := range aliasMatches {
-						aliasTableName := aliasMatch[1]
-						aliasName := aliasMatch[2]
-						if p.isKeyword(aliasTableName) || p.isKeyword(aliasName) {
-							continue
-						}
-						tableAliases[strings.ToLower(aliasName)] = aliasTableName
-					}
-				}
 				result.Tables = append(result.Tables, &model.SQLTable{
 					TableName:   tableName,
 					Context:     realContext,
@@ -1755,7 +2033,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 			// После UPDATE идёт SET, а не список таблиц через запятую (список за
 			// FROM матчится своей строкой FROM) — list-режим не включаем, иначе
 			// LHS-идентификаторы SET попадают в sql_tables как таблицы (design D1)
-			inFromTableList = !p.updateRe.MatchString(line)
+			inFromTableList = !p.updateRe.MatchString(anchoredTrimmed)
 		} else if inFromTableList {
 			context := tableContexts["current"]
 			if context != "" {
@@ -1763,16 +2041,16 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				if strings.Contains(line, "(") && !strings.Contains(line, ")") {
 					// Начало списка полей - выходим из режима таблиц
 					inFromTableList = false
-					continue
+					goto afterFromListHandling
 				}
 				if strings.Contains(line, ")") && !strings.Contains(line, "(") {
 					// Конец списка полей - выходим из режима таблиц
 					inFromTableList = false
-					continue
+					goto afterFromListHandling
 				}
 				// Если строка содержит запятые но это похоже на список полей, пропускаем
 				if strings.Contains(line, ",") && (strings.Contains(line, "(") || strings.Contains(line, ")")) && !strings.Contains(strings.ToUpper(line), "#M_") {
-					continue
+					goto afterFromListHandling
 				}
 				trimmedLine := strings.TrimSpace(line)
 				trimmedLower := strings.ToLower(trimmedLine)
@@ -1792,20 +2070,24 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 					strings.HasPrefix(trimmedLower, "set ") || trimmedLower == "set" ||
 					strings.HasPrefix(trimmedLower, "values ") || trimmedLower == "values" {
 					inFromTableList = false
-					continue
+					goto afterFromListHandling
 				}
 				if !strings.HasPrefix(trimmedLine, ",") && !p.continuedTableRe.MatchString(line) {
 					inFromTableList = false
 				} else if matches := p.continuedTableRe.FindStringSubmatch(line); matches != nil {
-					tableName := matches[1]
+					rawName := matches[1]
+					quoted := IsQuotedIdentifier(rawName)
+					tableName := NormalizeIdentifier(rawName)
 					cti := p.continuedTableRe.FindStringSubmatchIndex(line)
 					sysQualified := len(cti) >= 4 && isSystemSchemaQualified(line, cti[0], cti[2])
+					guarded := len(cti) >= 4 && isInsideLiteralOrComment(line, cti[2], lineNum)
 					// Dotted-старт строки x.y: если x — зарегистрированный алиас
 					// таблицы, это пара alias.column продолжения условия (ON/WHERE),
 					// а не таблица списка FROM; иначе — schema-квалифицированная таблица.
 					qualifierIsAlias := false
 					if len(cti) >= 4 && strings.Contains(line[cti[0]:cti[2]], ".") {
-						qual := strings.Trim(strings.TrimSpace(line[cti[0]:cti[2]]), ".")
+						qualRaw := strings.Trim(strings.TrimSpace(line[cti[0]:cti[2]]), ".")
+						qual := NormalizeIdentifier(qualRaw)
 						if _, ok := tableAliases[strings.ToLower(qual)]; ok {
 							qualifierIsAlias = true
 						}
@@ -1813,17 +2095,10 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 					if !qualifierIsAlias {
 						normalizedLine := strings.TrimSpace(line)
 						normalizedLine = strings.TrimSpace(strings.TrimLeft(normalizedLine, ","))
-						if aliasMatches := p.tableAliasRe.FindAllStringSubmatch("from "+normalizedLine, -1); aliasMatches != nil {
-							for _, aliasMatch := range aliasMatches {
-								aliasTableName := aliasMatch[1]
-								aliasName := aliasMatch[2]
-								if p.isKeyword(aliasTableName) || p.isKeyword(aliasName) {
-									continue
-								}
-								tableAliases[strings.ToLower(aliasName)] = aliasTableName
-							}
+						for k, v := range collectAliases("from "+normalizedLine, "", nil) {
+							tableAliases[k] = v
 						}
-						if !p.isKeyword(tableName) && !p.isIgnoredTableName(tableName) && !lineSeenTables[strings.ToLower(tableName)] && !sysQualified {
+						if isValidTableName(tableName, quoted) && !lineSeenTables[strings.ToLower(tableName)] && !sysQualified && !guarded && !isCTEName(tableName) {
 							colNumber := 0
 							if len(cti) >= 4 {
 								colNumber = cti[2] + 1
@@ -1843,6 +2118,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		} else {
 			inFromTableList = false
 		}
+	afterFromListHandling:
 
 		// Ищем временные таблицы pAPI_* вне обычного table context, чтобы не терять
 		// упоминания, но и не плодить дубли для уже найденных FROM/JOIN/UPDATE/INTO.
@@ -1857,13 +2133,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				if i < len(matchIndexes) && len(matchIndexes[i]) >= 4 {
 					colNumber = matchIndexes[i][2] + 1
 				}
-				if colNumber > 0 && p.isInsideSingleQuotedString(line, colNumber-1) {
-					continue
-				}
-				if colNumber > 0 && p.isInsideInlineComment(line, colNumber-1) {
-					continue
-				}
-				if colNumber > 0 && p.isInsideBlockComment(content, lineNum, colNumber-1) {
+				if colNumber > 0 && isInsideLiteralOrComment(line, colNumber-1, lineNum) {
 					continue
 				}
 
@@ -1903,13 +2173,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				if i < len(matchIndexes) && len(matchIndexes[i]) >= 2 {
 					colNumber = matchIndexes[i][0] + 1
 				}
-				if colNumber > 0 && p.isInsideSingleQuotedString(line, colNumber-1) {
-					continue
-				}
-				if colNumber > 0 && p.isInsideInlineComment(line, colNumber-1) {
-					continue
-				}
-				if colNumber > 0 && p.isInsideBlockComment(content, lineNum, colNumber-1) {
+				if colNumber > 0 && isInsideLiteralOrComment(line, colNumber-1, lineNum) {
 					continue
 				}
 
@@ -1936,23 +2200,39 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 		}
 
 		// Ищем поля table.column
+		lookupAlias := func(alias string, pos int) (string, bool) {
+			lower := strings.ToLower(alias)
+			if mainOpPos > 0 && mainOpPos < len(line) {
+				if pos < mainOpPos {
+					if v, ok := lineBodyAliases[lower]; ok {
+						return v, true
+					}
+				} else if v, ok := lineMainAliases[lower]; ok {
+					return v, true
+				}
+			}
+			v, ok := tableAliases[lower]
+			return v, ok
+		}
 		if matches := p.columnNameRe.FindAllStringSubmatch(line, -1); matches != nil {
 			matchIndexes := p.columnNameRe.FindAllStringSubmatchIndex(line, -1)
 			for i, m := range matches {
-				tableName := m[1]
+				tableName := NormalizeIdentifier(m[1])
+				columnName := NormalizeIdentifier(m[2])
 				colNumber := 0
 				tablePos := 0
 				if i < len(matchIndexes) && len(matchIndexes[i]) >= 6 {
 					colNumber = matchIndexes[i][4] + 1
 					tablePos = matchIndexes[i][2]
 				}
-				if tablePos >= 0 && p.isInsideSingleQuotedString(line, tablePos) {
+				if tablePos >= 0 && isInsideLiteralOrComment(line, tablePos, lineNum) {
 					continue
 				}
-				if tablePos >= 0 && p.isInsideInlineComment(line, tablePos) {
+				if tablePos >= 0 && IsInsideQuotedIdentifier(line, tablePos) {
 					continue
 				}
-				if tablePos >= 0 && p.isInsideBlockComment(content, lineNum, tablePos) {
+				if i < len(matchIndexes) && len(matchIndexes[i]) >= 6 &&
+					isSystemSchemaQualified(line, matchIndexes[i][0], matchIndexes[i][4]) {
 					continue
 				}
 				// Пара «schema.table» (dbo.tConfigParam): правый сегмент уже
@@ -1963,15 +2243,21 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				// известный алиас (select a.tKey from tKey a), пара легитимна
 				// и не пропускается: колонка, одноимённая таблице, не теряется
 				// (code-review C4)
-				if (lineSeenTables[strings.ToLower(m[2])] || stmtSeenTables[strings.ToLower(m[2])]) &&
-					tableAliases[strings.ToLower(tableName)] == "" {
+				aliasVal, aliasOK := lookupAlias(tableName, tablePos)
+				if (lineSeenTables[strings.ToLower(columnName)] || stmtSeenTables[strings.ToLower(columnName)]) &&
+					(!aliasOK || aliasVal == "") {
 					continue
 				}
-				if realTableName, ok := tableAliases[strings.ToLower(tableName)]; ok {
-					tableName = realTableName
+				if isCTEName(tableName) {
+					continue
+				}
+				if realTableName, ok := lookupAlias(tableName, tablePos); ok {
+					if realTableName == cteAliasMarker {
+						continue
+					}
 					result.Columns = append(result.Columns, &model.SQLColumn{
-						TableName:  tableName,
-						ColumnName: m[2],
+						TableName:  realTableName,
+						ColumnName: columnName,
 						LineNumber: lineNum,
 						ColNumber:  colNumber,
 					})
@@ -1979,7 +2265,7 @@ func (p *Parser) ParseContent(content string) (*ParseResult, error) {
 				}
 				pendingColumns = append(pendingColumns, pendingSQLColumn{
 					TableAlias: tableName,
-					ColumnName: m[2],
+					ColumnName: columnName,
 					LineNumber: lineNum,
 					ColNumber:  colNumber,
 				})
@@ -2123,47 +2409,7 @@ func (p *Parser) isInsideBlockComment(content string, lineNum int, pos int) bool
 	if lineNum <= 0 || pos < 0 {
 		return false
 	}
-	lines := strings.Split(content, "\n")
-	if lineNum > len(lines) || pos >= len(lines[lineNum-1]) {
-		return false
-	}
-	absolutePos := 0
-	for i := 0; i < lineNum-1; i++ {
-		absolutePos += len(lines[i]) + 1
-	}
-	absolutePos += pos
-
-	inString := false
-	inBlockComment := false
-	for i := 0; i < len(content); i++ {
-		if i == absolutePos {
-			return inBlockComment
-		}
-		if content[i] == '\'' {
-			if inString && i+1 < len(content) && content[i+1] == '\'' {
-				i++
-				continue
-			}
-			if !inBlockComment {
-				inString = !inString
-			}
-			continue
-		}
-		if inString {
-			continue
-		}
-		if !inBlockComment && i+1 < len(content) && content[i] == '/' && content[i+1] == '*' {
-			inBlockComment = true
-			i++
-			continue
-		}
-		if inBlockComment && i+1 < len(content) && content[i] == '*' && content[i+1] == '/' {
-			inBlockComment = false
-			i++
-			continue
-		}
-	}
-	return false
+	return newBlockCommentIndex(content).contains(lineNum, pos, len(content))
 }
 
 // isSystemSchemaQualified сообщает, квалифицировано ли захваченное имя таблицы
@@ -2180,10 +2426,7 @@ func isSystemSchemaQualified(line string, fullStart, nameStart int) bool {
 	if !strings.HasSuffix(prefix, ".") {
 		return false
 	}
-	qualifier := prefix[:len(prefix)-1]
-	if idx := strings.LastIndexAny(qualifier, " \t"); idx >= 0 {
-		qualifier = qualifier[idx+1:]
-	}
+	qualifier := lastIdentifierQualifier(prefix[:len(prefix)-1])
 	switch strings.ToLower(qualifier) {
 	case "sys", "information_schema":
 		return true
@@ -2303,9 +2546,10 @@ func (p *Parser) parseColumnDefinition(definition string) (string, string, bool)
 	if len(parts) < 2 {
 		return "", "", false
 	}
-	columnName := strings.Trim(parts[0], "([]`\"")
+	columnQuoted := IsQuotedIdentifier(parts[0])
+	columnName := NormalizeIdentifier(parts[0])
 	dataType := strings.Trim(parts[1], ",")
-	if columnName == "" || dataType == "" || p.isKeyword(columnName) {
+	if columnName == "" || dataType == "" || (!columnQuoted && p.isKeyword(columnName)) {
 		return "", "", false
 	}
 	return columnName, dataType, true

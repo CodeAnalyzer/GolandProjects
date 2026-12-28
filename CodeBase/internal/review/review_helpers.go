@@ -45,17 +45,14 @@ var (
 	reDclProcBody      = regexp.MustCompile(`(?i)DCL_PROC_BODY\s*\(`)
 
 	// Regexes для join/condition парсинга.
-	reHelperJoinEq               = regexp.MustCompile(`(?i)\b([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)\b\s*=\s*\b([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)\b`)
+	reHelperJoinEq               = regexp.MustCompile(`(?i)(` + sqlparser.IdentSegmentPattern + `)\s*\.\s*(` + sqlparser.IdentSegmentPattern + `)\s*=\s*(` + sqlparser.IdentSegmentPattern + `)\s*\.\s*(` + sqlparser.IdentSegmentPattern + `)`)
 	reHelperOnParts              = regexp.MustCompile(`(?i)\s+on\s+`)
-	reHelperUnqualifiedCondition = regexp.MustCompile(`(?i)\b([a-zA-Z_][a-zA-Z0-9_]*)\b\s*(=|<>|!=|>=|<=|>|<|\bin\b|\bbetween\b|\blike\b|\bis\b)`)
+	reHelperUnqualifiedCondition = regexp.MustCompile(`(?i)(` + sqlparser.IdentSegmentPattern + `)\s*(=|<>|!=|>=|<=|>|<|\bin\b|\bbetween\b|\blike\b|\bis\b)`)
 	reHelperSpid                 = regexp.MustCompile(`(?i)\b(spid)\b`)
 
 	// Regexes для парсинга типов данных.
 	reHelperNumericType = regexp.MustCompile(`(?i)\b(?:numeric|decimal)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)`)
 	reHelperVarcharType = regexp.MustCompile(`(?i)\b(?:nvarchar|nchar|varchar|char)\s*\(\s*(\d+)\s*\)`)
-
-	// Regexes для извлечения таблиц из FROM.
-	reHelperFromClause = regexp.MustCompile(`(?is)\bfrom\s+([a-z_#][a-z0-9_#]*)`)
 
 	// reDeletePtableMacro ищет вызовы M_DELETE_PTABLE* макросов в тексте.
 	reDeletePtableMacro = regexp.MustCompile(`(?i)\b(M_DELETE_PTABLE(?:_INMEM|_PARALLEL|_INDEX|_SPID_INDEX|_SPID_UNIQUE)?)\s*\(`)
@@ -522,7 +519,7 @@ func collectColumnsFromConditionBranch(branch string, tables []tableFromClause) 
 			if identifier == "" {
 				continue
 			}
-			re := cachedRegexp(`(?i)\b` + regexp.QuoteMeta(identifier) + `\.([a-zA-Z_][a-zA-Z0-9_]*)\b`)
+			re := cachedRegexp(`(?i)(?:^|[^A-Za-z0-9_#])(?:\[` + regexp.QuoteMeta(identifier) + `\]|"` + regexp.QuoteMeta(identifier) + `"|` + regexp.QuoteMeta(identifier) + `)\s*\.\s*(` + sqlparser.IdentSegmentPattern + `)`)
 			for _, match := range re.FindAllStringSubmatch(branch, -1) {
 				if len(match) < 2 {
 					continue
@@ -2304,6 +2301,7 @@ func (r *Runner) collectVariableWriteSites(ctx context.Context, parsed *sqlparse
 		}
 		if stmt, ok := parseSelectAssignStatement(fragment.QueryText); ok {
 			aliasMap := parseAliasMap(stmt.FromClause)
+			aliasMap = applyCTEToAliasMap(aliasMap, fragment.QueryText)
 			for _, a := range stmt.Assignments {
 				for _, wt := range r.resolveAssignmentWriterTypes(ctx, a.Expression, aliasMap, variableTypes) {
 					addWriter(a.TargetVariable, wt, fragment.LineNumber)
@@ -2361,6 +2359,7 @@ func (r *Runner) collectVariableWriteSites(ctx context.Context, parsed *sqlparse
 		}
 		if stmt, ok := parseUpdateSetStatement(fragment.QueryText); ok {
 			aliasMap := parseAliasMap(stmt.FromClause)
+			aliasMap = applyCTEToAliasMap(aliasMap, fragment.QueryText)
 			for _, a := range stmt.Assignments {
 				if !strings.HasPrefix(strings.TrimSpace(a.Target), "@") {
 					continue
@@ -2449,6 +2448,7 @@ func (r *Runner) collectVariableWriteSites(ctx context.Context, parsed *sqlparse
 			continue
 		}
 		aliasMap := parseAliasMap(cursorDecl.FromClause)
+		aliasMap = applyCTETablesToAliasMap(aliasMap, cursorDecl.CTETables)
 		defaultTable := parseFirstFromTable(cursorDecl.FromClause)
 		for i := 0; i < len(stmt.Variables); i++ {
 			if i >= len(cursorDecl.SelectExpressions) {
@@ -2886,7 +2886,7 @@ func containsColumnRef(expr string) bool {
 
 // isInsertSelectFragment проверяет, является ли фрагмент INSERT...SELECT.
 func isInsertSelectFragment(queryText string) bool {
-	trimmed := strings.TrimSpace(queryText)
+	trimmed := strings.TrimSpace(stripCTEPreambleText(queryText))
 	return hasPrefixFold(trimmed, "insert") && findTopLevelKeywordPosition(trimmed, "select") >= 0
 }
 
@@ -2965,12 +2965,12 @@ func parseFirstFromTable(fromClause string) string {
 		return ""
 	}
 
-	m := reHelperFromClause.FindStringSubmatch(fromClause)
-	if len(m) != 2 {
+	lower := strings.ToLower(fromClause)
+	idx := findKeywordPosition(lower, "from")
+	if idx < 0 {
 		return ""
 	}
-
-	return strings.TrimSpace(m[1])
+	return extractFirstTableFromFromClause(fromClause[idx+len("from"):])
 }
 
 func extractBareColumnName(expression string) string {

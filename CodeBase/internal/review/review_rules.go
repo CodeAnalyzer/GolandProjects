@@ -24,8 +24,8 @@ var (
 	reStringLiteral  = regexp.MustCompile(`'[^']*'`)
 	reFuncName       = regexp.MustCompile(`(?i)\b([a-z_][a-z0-9_]*)\s*\(`)
 	reDigitStart     = regexp.MustCompile(`^\d`)
-	reColumnRef      = regexp.MustCompile(`(?i)\b([a-z_][a-z0-9_]*)(?:\.([a-z_][a-z0-9_]*))?\b`)
-	reTableColumnRef = regexp.MustCompile(`(?i)\b([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\b`)
+	reColumnRef      = regexp.MustCompile(`(?i)(` + sqlparser.IdentSegmentPattern + `)(?:\.(` + sqlparser.IdentSegmentPattern + `))?`)
+	reTableColumnRef = regexp.MustCompile(`(?i)(` + sqlparser.IdentSegmentPattern + `)\s*\.\s*(` + sqlparser.IdentSegmentPattern + `)`)
 	reNumericSigned  = regexp.MustCompile(`^-?\d+(\.\d+)?$`)
 	reArithOp        = regexp.MustCompile(`(?i)\s[+\-*/]\s`)
 
@@ -126,6 +126,7 @@ func (r *Runner) checkDatatypeFetchInto(ctx context.Context, parsed *sqlparser.P
 		}
 
 		aliasMap := parseAliasMap(cursorDecl.FromClause)
+		aliasMap = applyCTETablesToAliasMap(aliasMap, cursorDecl.CTETables)
 		defaultTable := parseFirstFromTable(cursorDecl.FromClause)
 
 		count := len(stmt.Variables)
@@ -199,6 +200,7 @@ func (r *Runner) checkDatatypeSelectAssign(ctx context.Context, parsed *sqlparse
 		}
 
 		aliasMap := parseAliasMap(stmt.FromClause)
+		aliasMap = applyCTEToAliasMap(aliasMap, fragment.QueryText)
 		for _, assignment := range stmt.Assignments {
 			targetVariable := normalizeVariableName(assignment.TargetVariable)
 			targetType, exists := variableTypes[targetVariable]
@@ -2774,8 +2776,15 @@ func analyzeStatementForTableHintExists(lines []string, allLines []string, start
 
 	fullText := strings.Join(lines, " ")
 	fullText = removeBlockComments(fullText)
+	tablesSource := fullText
+	if pre := parseCTEPreamble(fullText); pre.HasCTE {
+		if mainType := cteMainStatementType(pre.Rest); mainType != "" {
+			stmtType = mainType
+		}
+		fullText = strings.TrimSpace(pre.Rest)
+	}
 
-	tables := extractTablesFromFromClause(fullText)
+	tables := extractTablesFromFromClause(tablesSource)
 	if len(tables) == 0 {
 		return findings
 	}
@@ -2834,6 +2843,7 @@ func (r *Runner) checkDatatypeUpdateSet(ctx context.Context, parsed *sqlparser.P
 		}
 
 		aliasMap := parseAliasMap(stmt.FromClause)
+		aliasMap = applyCTEToAliasMap(aliasMap, fragment.QueryText)
 		if stmt.TargetAlias != "" {
 			aliasMap[strings.ToLower(stmt.TargetAlias)] = stmt.TargetTable
 		}
@@ -2897,12 +2907,13 @@ func (r *Runner) checkDatatypeInsertSelect(ctx context.Context, parsed *sqlparse
 		}
 
 		aliasMap := parseAliasMap(stmt.FromClause)
+		aliasMap = applyCTEToAliasMap(aliasMap, fragment.QueryText)
 		count := len(stmt.TargetColumns)
 		if len(stmt.SelectExpressions) < count {
 			count = len(stmt.SelectExpressions)
 		}
 		for i := 0; i < count; i++ {
-			targetColumn := strings.TrimSpace(stmt.TargetColumns[i])
+			targetColumn := normalizeQualifiedPreserve(strings.TrimSpace(stmt.TargetColumns[i]))
 			expression := strings.TrimSpace(stmt.SelectExpressions[i])
 			if targetColumn == "" || expression == "" {
 				continue
@@ -2922,6 +2933,11 @@ func (r *Runner) checkDatatypeInsertSelect(ctx context.Context, parsed *sqlparse
 			}
 
 			sourceTypes := r.resolveExpressionTypes(ctx, expression, aliasMap)
+			if len(sourceTypes) == 0 {
+				if argType := r.resolveArgType(ctx, expression, nil, aliasMap); argType != "" {
+					sourceTypes = []string{argType}
+				}
+			}
 			for _, sourceType := range sourceTypes {
 				if !isPotentialPrecisionLoss(sourceType, targetType) {
 					continue
@@ -3196,6 +3212,9 @@ var ansiJoinCursorOpKeywords = []string{
 // с ключевого слова начала оператора; следующий символ — не часть слова
 // (макро-литералы вида __DECLARE_CURSOR__(C) отделяются скобкой).
 func ansiJoinLineStartsStatement(trimmedLower string) bool {
+	if isCTEPreambleStart(trimmedLower) {
+		return true
+	}
 	for _, kw := range ansiJoinStatementStartKeywords {
 		if !strings.HasPrefix(trimmedLower, kw) {
 			continue
@@ -3809,6 +3828,13 @@ func analyzeStatementForFullScan(lines []string, startLine int, file *indexedFil
 		cleanedLines[i] = removeComments(ln)
 	}
 	fullText := strings.Join(cleanedLines, " ")
+	tablesSource := fullText
+	if pre := parseCTEPreamble(fullText); pre.HasCTE {
+		fullText = strings.TrimSpace(pre.Rest)
+		if mainType := cteMainStatementType(fullText); mainType != "" {
+			stmtType = mainType
+		}
+	}
 	lower := strings.ToLower(fullText)
 
 	// Для MERGE проверяем наличие ON условия
@@ -3828,8 +3854,8 @@ func analyzeStatementForFullScan(lines []string, startLine int, file *indexedFil
 		return nil
 	}
 
-	// Извлекаем все таблицы из FROM clause
-	tables := extractTablesFromFromClause(fullText)
+	// Извлекаем все таблицы из FROM clause (с CTE-фильтрацией)
+	tables := extractTablesFromFromClause(tablesSource)
 
 	// Для UPDATE: дополняем алиасы целевых таблиц из FROM-части
 	// Если целевая таблица без алиаса, но есть в FROM с алиасом — используем тот алиас
@@ -4098,6 +4124,8 @@ func (r *Runner) checkTableHintIsRight(ctx context.Context, file *indexedFile) (
 			// Для INSERT...SELECT не разрываем на внутреннем SELECT
 			if isInsertStmt && nextKw == "select" {
 				// продолжаем накапливать буфер
+			} else if isOnlyCTEPreamble(strings.Join(stmtBuffer, " ")) && nextKw != "" {
+				// Основной оператор после CTE-преамбулы — часть того же оператора.
 			} else if parenDepth == 0 && depthBefore == 0 {
 				items := analyzeStatementForHintType(stmtBuffer, stmtStartLine, file)
 				findings = append(findings, items...)
@@ -4154,8 +4182,15 @@ func analyzeStatementForHintType(lines []string, startLine int, file *indexedFil
 	for _, stmtRange := range statements {
 		stmt := stmtRange.Text
 		stmtStartPos := stmtRange.StartPos + trimOffset
+		mainStmt := stmt
+		if pre := parseCTEPreamble(mainStmt); pre.HasCTE {
+			mainStmt = strings.TrimSpace(pre.Rest)
+			if mainStmt == "" {
+				continue
+			}
+		}
 
-		lowerStmt := strings.ToLower(stmt)
+		lowerStmt := strings.ToLower(mainStmt)
 
 		// Определяем тип операции
 		var stmtType string
@@ -4169,16 +4204,16 @@ func analyzeStatementForHintType(lines []string, startLine int, file *indexedFil
 			continue
 		}
 
-		// Извлекаем таблицы из FROM clause
+		// Извлекаем таблицы из FROM clause (с CTE-фильтрацией)
 		tables := extractTablesFromFromClause(stmt)
 
 		// Определяем целевую таблицу
 		targetTable := ""
 		switch stmtType {
 		case "update":
-			targetTable = extractUpdateTargetTable(stmt)
+			targetTable = extractUpdateTargetTable(mainStmt)
 		case "delete":
-			targetTable = extractDeleteTargetTable(stmt)
+			targetTable = extractDeleteTargetTable(mainStmt)
 		}
 
 		// Подсчитываем, сколько раз каждая таблица встречается в FROM
@@ -4410,6 +4445,8 @@ func (r *Runner) checkMaxProcParam(ctx context.Context, parsed *sqlparser.ParseR
 	return findings, nil
 }
 
+const maxModifyOutProcCTELines = 200
+
 func (r *Runner) checkModifyOutProc(ctx context.Context, parsed *sqlparser.ParseResult, file *indexedFile) ([]Finding, error) {
 	if isDataOrPatchPath(file.Path) {
 		return nil, nil
@@ -4434,10 +4471,15 @@ func (r *Runner) checkModifyOutProc(ctx context.Context, parsed *sqlparser.Parse
 
 	lines := strings.Split(text, "\n")
 	findings := make([]Finding, 0)
+	var cteBuffer strings.Builder
+	inCTE := false
+	cteStartLine := 0
 
 	for i, line := range lines {
 		lineNo := i + 1
 		if inProc[lineNo] {
+			cteBuffer.Reset()
+			inCTE = false
 			continue
 		}
 		trimmed := strings.TrimSpace(line)
@@ -4448,25 +4490,64 @@ func (r *Runner) checkModifyOutProc(ctx context.Context, parsed *sqlparser.Parse
 		if strings.HasPrefix(trimmed, "--") {
 			continue
 		}
+		// CTE-преамбула в начале оператора: многострочную накапливаем, чтобы
+		// разобрать `) update/insert/delete/truncate` на строке закрытия CTE.
+		if inCTE {
+			cteBuffer.WriteString("\n")
+			cteBuffer.WriteString(line)
+			pre := parseCTEPreamble(cteBuffer.String())
+			if !pre.HasCTE {
+				if lineNo-cteStartLine < maxModifyOutProcCTELines {
+					continue
+				}
+				// Защита от незавершённой преамбулы: не копим буфер до EOF,
+				// сбрасываем состояние и пробуем разобрать текущую строку.
+				cteBuffer.Reset()
+				inCTE = false
+			} else {
+				rest := strings.TrimSpace(pre.Rest)
+				cteBuffer.Reset()
+				inCTE = false
+				if rest == "" {
+					continue
+				}
+				trimmed = rest
+			}
+		} else if isCTEPreambleStart(trimmed) || startsWithCTEPreambleHeader(trimmed) {
+			pre := parseCTEPreamble(trimmed)
+			if pre.HasCTE {
+				rest := strings.TrimSpace(pre.Rest)
+				if rest == "" {
+					continue
+				}
+				trimmed = rest
+			} else {
+				cteBuffer.Reset()
+				cteBuffer.WriteString(line)
+				inCTE = true
+				cteStartLine = lineNo
+				continue
+			}
+		}
 
 		var tableName string
 		var keyword string
 
 		if m := modifyOutProcInsertRe.FindStringSubmatch(trimmed); m != nil {
-			tableName = m[1]
+			tableName = normalizeQualifiedPreserve(m[1])
 			keyword = "INSERT"
 		} else if m := modifyOutProcUpdateRe.FindStringSubmatch(trimmed); m != nil {
 			// UPDATE STATISTICS — пропускаем
 			if strings.HasPrefix(strings.ToLower(m[1]), "statistics") {
 				continue
 			}
-			tableName = m[1]
+			tableName = normalizeQualifiedPreserve(m[1])
 			keyword = "UPDATE"
 		} else if m := modifyOutProcDeleteRe.FindStringSubmatch(trimmed); m != nil {
-			tableName = m[1]
+			tableName = normalizeQualifiedPreserve(m[1])
 			keyword = "DELETE"
 		} else if m := modifyOutProcTruncateRe.FindStringSubmatch(trimmed); m != nil {
-			tableName = m[1]
+			tableName = normalizeQualifiedPreserve(m[1])
 			keyword = "TRUNCATE"
 		} else {
 			continue
@@ -5278,19 +5359,16 @@ func (r *Runner) checkDateIntoString(ctx context.Context, parsed *sqlparser.Pars
 		if !strings.Contains(strings.ToLower(line), "insert") {
 			continue
 		}
-		m := reInsertValues.FindStringSubmatch(line)
-		if len(m) != 4 {
+		table, cols, exprs, ok := parseInsertValuesStatement(line)
+		if !ok {
 			continue
 		}
-		table := strings.TrimSpace(m[1])
-		cols := splitTopLevelCSV(m[2])
-		exprs := splitTopLevelCSV(m[3])
 		count := len(cols)
 		if len(exprs) < count {
 			count = len(exprs)
 		}
 		for j := 0; j < count; j++ {
-			col := normalizeIdentifier(cols[j])
+			col := normalizeQualifiedPreserve(cols[j])
 			expr := strings.TrimSpace(exprs[j])
 			if col == "" || expr == "" {
 				continue
@@ -5865,19 +5943,16 @@ func (r *Runner) checkEmptyStringDate(ctx context.Context, parsed *sqlparser.Par
 		if !strings.Contains(strings.ToLower(line), "insert") {
 			continue
 		}
-		m := reInsertValues.FindStringSubmatch(line)
-		if len(m) != 4 {
+		table, cols, exprs, ok := parseInsertValuesStatement(line)
+		if !ok {
 			continue
 		}
-		table := strings.TrimSpace(m[1])
-		cols := splitTopLevelCSV(m[2])
-		exprs := splitTopLevelCSV(m[3])
 		count := len(cols)
 		if len(exprs) < count {
 			count = len(exprs)
 		}
 		for j := 0; j < count; j++ {
-			col := normalizeIdentifier(cols[j])
+			col := normalizeQualifiedPreserve(cols[j])
 			expr := strings.TrimSpace(exprs[j])
 			if col == "" || expr == "" {
 				continue
@@ -6319,16 +6394,17 @@ func (r *Runner) checkUsageVarInSameSelect(ctx context.Context, parsed *sqlparse
 		// поэтому нумерация строк не меняется.
 		queryText = removeComments(queryText)
 		queryText = truncateAtStatementBoundary(queryText)
+		bodyText := stripCTEPreambleText(queryText)
 
-		stmt, ok := parseSelectAssignStatement(queryText)
+		stmt, ok := parseSelectAssignStatement(bodyText)
 		if ok {
 			assignments = stmt.Assignments
 		} else {
-			lower := strings.ToLower(queryText)
+			lower := strings.ToLower(bodyText)
 			if !strings.HasPrefix(lower, "select") {
 				continue
 			}
-			selectPart := strings.TrimSpace(queryText[len("select"):])
+			selectPart := strings.TrimSpace(bodyText[len("select"):])
 			parts := splitTopLevelCSV(selectPart)
 			for _, part := range parts {
 				m := reVarAssignInSelect.FindStringSubmatch(strings.TrimSpace(part))
@@ -6343,14 +6419,14 @@ func (r *Runner) checkUsageVarInSameSelect(ctx context.Context, parsed *sqlparse
 		}
 
 		// Дополнительный проход: извлекаем assignment'ы из CASE-выражений
-		lower := strings.ToLower(queryText)
+		lower := strings.ToLower(bodyText)
 		if strings.HasPrefix(lower, "select") {
-			fromPos := findTopLevelKeywordPosition(queryText, "from")
+			fromPos := findTopLevelKeywordPosition(bodyText, "from")
 			var selectPart string
 			if fromPos >= 0 {
-				selectPart = strings.TrimSpace(queryText[len("select"):fromPos])
+				selectPart = strings.TrimSpace(bodyText[len("select"):fromPos])
 			} else {
-				selectPart = strings.TrimSpace(queryText[len("select"):])
+				selectPart = strings.TrimSpace(bodyText[len("select"):])
 			}
 			parts := splitTopLevelCSV(selectPart)
 			for _, part := range parts {
@@ -6399,9 +6475,10 @@ func (r *Runner) checkStatementsWithJoinsRequireAliases(ctx context.Context, par
 			continue
 		}
 
-		queryText := strings.TrimSpace(fragment.QueryText)
+		fullQuery := strings.TrimSpace(fragment.QueryText)
 		// Обрезаем на границе следующего оператора, если парсер объединил несколько в один фрагмент
-		queryText = truncateAtStatementBoundary(queryText)
+		fullQuery = truncateAtStatementBoundary(fullQuery)
+		queryText := truncateAtStatementBoundary(stripCTEPreambleText(fullQuery))
 		lower := strings.ToLower(queryText)
 
 		var selectPart string
@@ -6458,7 +6535,7 @@ func (r *Runner) checkStatementsWithJoinsRequireAliases(ctx context.Context, par
 			}
 		}
 
-		tables := extractTablesFromFromClause(queryText)
+		tables := extractTablesFromFromClause(fullQuery)
 		if len(tables) < 2 {
 			continue
 		}
@@ -6510,7 +6587,7 @@ func (r *Runner) checkStatementsWithJoinsRequireAliases(ctx context.Context, par
 				colNames = r.filterKnownNames(ctx, colNames)
 				colNames = filterOutTableNames(colNames, knownTableNames)
 				for _, colName := range colNames {
-					lineOffset := findColLineOffsetInPart(queryText, offsetPart, colName)
+					lineOffset := findColLineOffsetInPart(fullQuery, offsetPart, colName)
 					findings = append(findings, Finding{
 						Rule:             RuleStatementsWithJoinsRequireAliases,
 						Severity:         SeverityPostgreReq,
@@ -6529,7 +6606,7 @@ func (r *Runner) checkStatementsWithJoinsRequireAliases(ctx context.Context, par
 			colNames = r.filterKnownNames(ctx, colNames)
 			colNames = filterOutTableNames(colNames, knownTableNames)
 			for _, colName := range colNames {
-				lineOffset := findColLineOffsetInPart(queryText, wherePart, colName)
+				lineOffset := findColLineOffsetInPart(fullQuery, wherePart, colName)
 				findings = append(findings, Finding{
 					Rule:             RuleStatementsWithJoinsRequireAliases,
 					Severity:         SeverityPostgreReq,
@@ -6548,7 +6625,7 @@ func (r *Runner) checkStatementsWithJoinsRequireAliases(ctx context.Context, par
 			colNames = r.filterKnownNames(ctx, colNames)
 			colNames = filterOutTableNames(colNames, knownTableNames)
 			for _, colName := range colNames {
-				lineOffset := findColLineOffsetInPart(queryText, onPart, colName)
+				lineOffset := findColLineOffsetInPart(fullQuery, onPart, colName)
 				findings = append(findings, Finding{
 					Rule:             RuleStatementsWithJoinsRequireAliases,
 					Severity:         SeverityPostgreReq,
@@ -6844,6 +6921,7 @@ func (r *Runner) checkIsNullSameTypes(ctx context.Context, parsed *sqlparser.Par
 		}
 
 		aliasMap := parseAliasMap(extractFromClause(queryText))
+		aliasMap = applyCTEToAliasMap(aliasMap, queryText)
 
 		for _, call := range isnullCalls {
 			type1 := r.resolveArgType(ctx, call[0], variableTypes, aliasMap)
@@ -7190,6 +7268,7 @@ func (r *Runner) checkDiffTypesComparison(ctx context.Context, parsed *sqlparser
 			aliasMap = parseAliasMap(fromClause)
 			aliasCache[fromClause] = aliasMap
 		}
+		aliasMap = applyCTEToAliasMap(aliasMap, queryText)
 
 		// Собираем все выражения для проверки: WHERE, ON, CASE WHEN
 		exprParts := make([]string, 0)
@@ -7347,6 +7426,7 @@ func (r *Runner) checkFloatToStringConvert(ctx context.Context, parsed *sqlparse
 		}
 		queryText := fragment.QueryText
 		aliasMap := parseAliasMap(extractFromClause(queryText))
+		aliasMap = applyCTEToAliasMap(aliasMap, queryText)
 
 		// Ищем CONVERT(targetType, floatExpr, ...)
 		convertMatches := reConvertStart.FindAllStringIndex(queryText, -1)
@@ -7513,7 +7593,7 @@ func (r *Runner) checkSelectAfterSetRowcount(ctx context.Context, parsed *sqlpar
 
 		// Case 2: INSERT INTO ... SELECT ... FROM ... без ORDER BY
 		if isInsertSelectFragment(queryText) {
-			selectExpr := extractInsertSelectExpr(queryText)
+			selectExpr := extractInsertSelectExpr(stripCTEPreambleText(queryText))
 			if selectExpr != "" && containsColumnRef(selectExpr) {
 				key := fmt.Sprintf("%d|%s", fragment.LineNumber, selectExpr)
 				if _, exists := seen[key]; exists {
@@ -7548,7 +7628,7 @@ func (r *Runner) checkAliasWhenUsingUnion(ctx context.Context, parsed *sqlparser
 		if fragment == nil {
 			continue
 		}
-		queryText := fragment.QueryText
+		queryText := strings.TrimSpace(stripCTEPreambleText(fragment.QueryText))
 		lower := strings.ToLower(queryText)
 
 		// Проверяем только если есть UNION на top-level

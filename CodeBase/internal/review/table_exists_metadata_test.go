@@ -274,12 +274,12 @@ as
 	// литерала как DML-таблицу — иначе тест вакуумен.
 	quotedNoiseSeen := false
 	for _, tbl := range parsed.Tables {
-		if normalizeIdentifier(tbl.TableName) == "contract" && tableExistsDMLContexts[tbl.Context] {
+		if normalizeIdentifier(tbl.TableName) == "contract" {
 			quotedNoiseSeen = true
 		}
 	}
-	if !quotedNoiseSeen {
-		t.Fatal("guard failed: парсер должен извлечь contract из PROFILE_TIME_EX('update contract')")
+	if quotedNoiseSeen {
+		t.Fatal("guard failed: string literal from PROFILE_TIME_EX must not produce table contract")
 	}
 
 	findings, err := r.checkTableExistsInMetadata(context.Background(), parsed, file)

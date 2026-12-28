@@ -430,6 +430,11 @@ select a.ID from tReal a where a.Name = 'join tIgnored'
 			found[table.TableName] = true
 		}
 	}
+	for _, junk := range []string{"tString", "tInlineComment", "tBlockComment", "tIgnored"} {
+		if found[junk] {
+			t.Fatalf("unexpected junk table %q in %+v", junk, found)
+		}
+	}
 	if !found["tReal"] {
 		t.Fatalf("expected tReal table, got %+v", found)
 	}

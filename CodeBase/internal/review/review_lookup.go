@@ -25,9 +25,10 @@ var (
 	reLookupIndexHintRemove  = regexp.MustCompile(`(?i)\s+M_\w+_INDEX\s*\([^)]+\)`)
 	reLookupNolock           = regexp.MustCompile(`(?i)\s+NOLOCK`)
 	reLookupWithHint         = regexp.MustCompile(`(?i)\s+WITH\s*\([^)]+\)`)
+	reLookupJoinSeparator    = regexp.MustCompile(`(?is)\s+(?:(?:inner|left|right|full|cross)(?:\s+outer)?\s+)?join\s+`)
 
 	// conditionParseRegexes используются при извлечении условий WHERE/ON.
-	reLookupQualifiedRef = regexp.MustCompile(`(?i)(\w+)\.(\w+)`)
+	reLookupQualifiedRef = regexp.MustCompile(`(?i)(` + sqlparser.IdentSegmentPattern + `)\s*\.\s*(` + sqlparser.IdentSegmentPattern + `)`)
 	reLookupCondition    = regexp.MustCompile(`(?i)\b(\w+)\s*(=|<>|!=|<|>|<=|>=|like|in|between)`)
 	// reLookupOn           = regexp.MustCompile(`(?i)\s+on\s+`)
 )
@@ -1270,12 +1271,7 @@ func parseTablesInFromClauseDepth(fromClause string, depth int, scopeLower strin
 
 	// Разбиваем по запятым (comma-join) и JOIN
 	// Сначала заменяем JOIN-ы на разделители
-	normalized := strings.ReplaceAll(lower, " inner join ", ",")
-	normalized = strings.ReplaceAll(normalized, " left join ", ",")
-	normalized = strings.ReplaceAll(normalized, " right join ", ",")
-	normalized = strings.ReplaceAll(normalized, " full join ", ",")
-	normalized = strings.ReplaceAll(normalized, " cross join ", ",")
-	normalized = strings.ReplaceAll(normalized, " join ", ",")
+	normalized := reLookupJoinSeparator.ReplaceAllString(lower, ",")
 
 	// Разбиваем по запятым с учетом вложенных скобок
 	// Это предотвращает ложное разделение по запятым внутри isnull(arg1, arg2)
@@ -1363,39 +1359,31 @@ func parseTableWithAlias(part string) tableFromClause {
 		return result
 	}
 
-	// Разбиваем на токены: table alias или table AS alias
-	tokens := strings.Fields(part)
-	if len(tokens) == 0 {
+	rawTable, tableEnd, ok := readQualifiedSQLIdentifierAt(part, 0)
+	if !ok {
 		return result
 	}
-
-	// Очищаем имя таблицы от скобок, которые могли попасть из-за неправильного разделения
-	result.TableName = strings.Trim(tokens[0], "()")
-
+	tableName := normalizeQualifiedPreserve(rawTable)
 	// Guard: @-переменная не является таблицей (артефакт парсинга fetch-списков
 	// и строковых литералов лог-макросов); реальных `from @t` в корпусе нет
-	if strings.HasPrefix(result.TableName, "@") {
+	if strings.HasPrefix(tableName, "@") {
 		return tableFromClause{}
 	}
 
 	// Guard: SQL-ключевое слово не может быть именем таблицы (артефакт парсинга)
-	if _, reserved := sqlReservedTableNames[result.TableName]; reserved {
-		return tableFromClause{}
-	}
-
-	// Ищем алиас (после AS или просто следующий токен)
-	for i := 1; i < len(tokens); i++ {
-		token := strings.ToLower(tokens[i])
-		if token == "as" && i+1 < len(tokens) {
-			result.Alias = tokens[i+1]
-			break
+	// Квотированный идентификатор ключевым словом не считается.
+	if !strings.HasPrefix(strings.TrimSpace(rawTable), "[") && !strings.HasPrefix(strings.TrimSpace(rawTable), "\"") {
+		if _, reserved := sqlReservedTableNames[strings.ToLower(tableName)]; reserved {
+			return tableFromClause{}
 		}
-		if token != "" && !strings.HasPrefix(token, "(") {
-			// Проверяем, что это не подсказка индекса
-			if !strings.Contains(token, "(") {
-				result.Alias = tokens[i]
-				break
-			}
+	}
+	result.TableName = tableName
+
+	// Ищем алиас (после AS или просто следующий токен, пропуская хинты/макросы)
+	rest := strings.TrimSpace(part[tableEnd:])
+	if rest != "" {
+		if aliasName := parseAliasAfterTable(part, tableEnd); aliasName != "" {
+			result.Alias = aliasName
 		}
 	}
 
@@ -1403,6 +1391,28 @@ func parseTableWithAlias(part string) tableFromClause {
 }
 
 func extractTablesFromFromClause(fullText string) []tableFromClause {
+	pre := parseCTEPreamble(fullText)
+	if pre.HasCTE {
+		fullText = pre.Rest
+		if strings.TrimSpace(fullText) == "" {
+			return []tableFromClause{}
+		}
+	}
+	tables := extractTablesFromFromClauseRaw(fullText)
+	if !pre.HasCTE {
+		return tables
+	}
+	filtered := make([]tableFromClause, 0, len(tables))
+	for _, table := range tables {
+		if pre.Contains(table.TableName) {
+			continue
+		}
+		filtered = append(filtered, table)
+	}
+	return filtered
+}
+
+func extractTablesFromFromClauseRaw(fullText string) []tableFromClause {
 	result := make([]tableFromClause, 0)
 
 	// Удаляем комментарии перед парсингом
@@ -1566,7 +1576,9 @@ func extractColumnRefsFromWhere(lower string) whereAnalysisResult {
 	matches := reLookupQualifiedRef.FindAllStringSubmatch(wherePart, -1)
 	for _, m := range matches {
 		if len(m) >= 2 {
-			result.Aliases = append(result.Aliases, strings.ToLower(m[1]))
+			if alias := normalizeIdentifier(m[1]); alias != "" {
+				result.Aliases = append(result.Aliases, alias)
+			}
 		}
 	}
 
@@ -1595,7 +1607,9 @@ func extractColumnRefsFromOn(lower string) []string {
 			matches := reLookupQualifiedRef.FindAllStringSubmatch(current.String(), -1)
 			for _, m := range matches {
 				if len(m) >= 2 {
-					result = append(result, strings.ToLower(m[1]))
+					if alias := normalizeIdentifier(m[1]); alias != "" {
+						result = append(result, alias)
+					}
 				}
 			}
 		}
@@ -1658,8 +1672,8 @@ func extractColumnRefsFromExpression(expression string) []columnRef {
 		if len(m) < 3 {
 			continue
 		}
-		table := strings.TrimSpace(m[1])
-		column := strings.TrimSpace(m[2])
+		table := sqlparser.NormalizeIdentifier(strings.TrimSpace(m[1]))
+		column := sqlparser.NormalizeIdentifier(strings.TrimSpace(m[2]))
 		key := strings.ToLower(table + "." + column)
 		if table == "" || column == "" {
 			continue
@@ -1697,35 +1711,21 @@ func extractFirstTableFromFromClause(text string) string {
 		return ""
 	}
 
-	lower := strings.ToLower(trimmed)
-
 	// Пропускаем открывающую скобку подзапроса
 	if strings.HasPrefix(trimmed, "(") {
 		return ""
 	}
 
-	// Ищем конец имени таблицы (пробел, запятая, JOIN, WHERE, etc.)
-	endMarkers := []string{" ", "\t", ",", "\n", "\r", "inner", "left", "right", "full", "cross", "join", "where", "group", "having", "order", "union", "except", "intersect", ";"}
-	endIdx := len(trimmed)
-	for _, marker := range endMarkers {
-		if idx := strings.Index(lower, marker); idx >= 0 && idx < endIdx {
-			endIdx = idx
-		}
+	raw, _, ok := readQualifiedSQLIdentifierAt(trimmed, 0)
+	if !ok {
+		return ""
 	}
-
-	if endIdx > 0 {
-		table := strings.TrimSpace(trimmed[:endIdx])
-		// Убираем возможные хинты вида "table M_INDEX(...)" или "table WITH (...)"
-		if spaceIdx := strings.Index(table, " "); spaceIdx > 0 {
-			table = table[:spaceIdx]
-		}
-		return table
-	}
-
-	return trimmed
+	// Убираем возможные хинты вида "table M_INDEX(...)" или "table WITH (...)"
+	return normalizeQualifiedPreserve(raw)
 }
 
 func extractTableNameFromStatement(fullText, stmtType string) string {
+	fullText = stripCTEPreambleText(fullText)
 	switch stmtType {
 	case "select":
 		return extractTableAfterFrom(fullText)
@@ -1821,150 +1821,106 @@ func extractNextIdentifier(fullText string, startPos int) string {
 		return ""
 	}
 
-	endPos := startPos
-	for endPos < len(fullText) {
-		ch := fullText[endPos]
-		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '(' || ch == ')' || ch == ';' || ch == ',' {
-			break
+	raw, endPos, ok := readQualifiedSQLIdentifierAt(fullText, startPos)
+	if !ok {
+		// Fallback для не-идентификаторов (сохраняет прежнее поведение).
+		endPos = startPos
+		for endPos < len(fullText) {
+			ch := fullText[endPos]
+			if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '(' || ch == ')' || ch == ';' || ch == ',' {
+				break
+			}
+			endPos++
 		}
-		endPos++
-	}
-
-	if startPos < endPos {
-		return strings.TrimSpace(fullText[startPos:endPos])
-	}
-
-	return ""
-}
-
-func extractDeleteTargetTable(fullText string) string {
-	lower := strings.ToLower(fullText)
-
-	// DELETE FROM table ...
-	if strings.HasPrefix(lower, "delete from") {
-		lower = strings.TrimPrefix(lower, "delete from")
-		lower = strings.TrimLeft(lower, " \t")
-		endIdx := strings.Index(lower, " ")
-		if endIdx < 0 {
-			endIdx = len(lower)
-		}
-		if endIdx > 0 {
-			startPos := len("delete from")
-			return strings.TrimSpace(fullText[startPos : startPos+endIdx])
+		if startPos < endPos {
+			return strings.TrimSpace(fullText[startPos:endPos])
 		}
 		return ""
 	}
+	_ = endPos
+	return normalizeQualifiedPreserve(raw)
+}
 
-	// DELETE table FROM table, ...
-	if strings.HasPrefix(lower, "delete ") {
-		lower = strings.TrimPrefix(lower, "delete ")
-		lower = strings.TrimLeft(lower, " \t")
-		endIdx := strings.Index(lower, " ")
-		fromIdx := strings.Index(lower, "from")
-		if fromIdx >= 0 && (endIdx == -1 || fromIdx < endIdx) {
-			endIdx = fromIdx
-		}
-		if endIdx > 0 {
-			startPos := len("delete ")
-			return strings.TrimSpace(fullText[startPos : startPos+endIdx])
-		}
+func extractDeleteTargetTable(fullText string) string {
+	trimmed := strings.TrimSpace(fullText)
+	pre := parseCTEPreamble(trimmed)
+	if pre.HasCTE {
+		trimmed = strings.TrimSpace(pre.Rest)
 	}
-
-	return ""
+	lower := strings.ToLower(trimmed)
+	idx := findKeywordPosition(lower, "delete")
+	if idx < 0 {
+		return ""
+	}
+	pos := idx + len("delete")
+	pos = skipSQLWSAndComments(trimmed, pos)
+	if keywordAtFold(trimmed, pos, "from") {
+		pos = skipSQLWSAndComments(trimmed, pos+len("from"))
+	}
+	return extractNextIdentifier(trimmed, pos)
 }
 
 func extractUpdateTargetTable(fullText string) string {
 	fullText = strings.TrimSpace(fullText)
+	pre := parseCTEPreamble(fullText)
+	if pre.HasCTE {
+		fullText = strings.TrimSpace(pre.Rest)
+	}
 	lower := strings.ToLower(fullText)
 	if !strings.HasPrefix(lower, "update") {
 		return ""
 	}
 
-	remainder := strings.TrimSpace(fullText[len("update"):])
-	if remainder == "" {
-		return ""
-	}
-
-	parts := strings.Fields(remainder)
-	if len(parts) == 0 {
-		return ""
-	}
-
-	if strings.EqualFold(parts[0], "top") {
-		if len(parts) < 2 {
-			return ""
-		}
-		i := 1
-		if strings.HasPrefix(parts[i], "(") {
-			for i < len(parts) && !strings.Contains(parts[i], ")") {
-				i++
+	pos := skipSQLWSAndComments(fullText, len("update"))
+	if keywordAtFold(fullText, pos, "top") {
+		pos = skipSQLWSAndComments(fullText, pos+len("top"))
+		if pos < len(fullText) && fullText[pos] == '(' {
+			end, closed := skipBalancedParens(fullText, pos)
+			if !closed {
+				return ""
 			}
-			if i+1 < len(parts) {
-				return strings.TrimSpace(parts[i+1])
+			pos = skipSQLWSAndComments(fullText, end)
+		} else {
+			for pos < len(fullText) && !isSpaceByte(fullText[pos]) {
+				pos++
 			}
-			return ""
+			pos = skipSQLWSAndComments(fullText, pos)
+			if keywordAtFold(fullText, pos, "percent") {
+				pos = skipSQLWSAndComments(fullText, pos+len("percent"))
+			}
 		}
-		if len(parts) >= 3 {
-			return strings.TrimSpace(parts[2])
-		}
-		return ""
 	}
-
-	return strings.TrimSpace(parts[0])
+	return extractNextIdentifier(fullText, pos)
 }
 
 func parseInsertTableName(line string) string {
 	lower := strings.ToLower(line)
-
-	// Находим INSERT
-	insertIdx := strings.Index(lower, "insert")
+	insertIdx := findKeywordPosition(lower, "insert")
 	if insertIdx == -1 {
 		return ""
 	}
-
-	// Пропускаем INSERT
-	pos := insertIdx + 6
-
-	// Пропускаем пробелы
-	for pos < len(line) && (line[pos] == ' ' || line[pos] == '\t') {
-		pos++
-	}
-
-	// Пропускаем INTO если есть
-	if pos+4 <= len(lower) && lower[pos:pos+4] == "into" {
-		pos += 4
-		// Пропускаем пробелы
-		for pos < len(line) && (line[pos] == ' ' || line[pos] == '\t') {
-			pos++
-		}
-	}
-
-	// Извлекаем имя таблицы
-	if pos >= len(line) {
+	head, ok := parseInsertHead(line, insertIdx)
+	if !ok {
 		return ""
 	}
-
-	start := pos
-	for pos < len(line) && (line[pos] != ' ' && line[pos] != '\t' && line[pos] != '(' && line[pos] != ';') {
-		pos++
-	}
-
-	if start < pos {
-		return strings.TrimSpace(line[start:pos])
-	}
-
-	return ""
+	return head.Target
 }
 
 func findStatementStart(lower string) (string, int) {
 	types := []string{"select", "delete", "update", "merge"}
+	bestIdx := -1
+	bestType := ""
 	for _, stmtType := range types {
-		idx := findKeywordPosition(lower, stmtType)
-		if idx >= 0 {
-			return stmtType, idx
+		if idx := findKeywordPosition(lower, stmtType); idx >= 0 {
+			bestIdx = idx
+			bestType = stmtType
+			break
 		}
 	}
-	return "", -1
+	if cteType, cteIdx, ok := findCTEStatementStart(lower); ok && (bestIdx == -1 || cteIdx < bestIdx) {
+		return cteType, cteIdx
+	}
+	return bestType, bestIdx
 }
 
 func findStatementStartForTableHintExists(lower string) (string, int) {
@@ -1978,18 +1934,28 @@ func findStatementStartForTableHintExists(lower string) (string, int) {
 			bestType = stmtType
 		}
 	}
+	if cteType, cteIdx, ok := findCTEStatementStart(lower); ok && (bestIdx == -1 || cteIdx < bestIdx) {
+		return cteType, cteIdx
+	}
 
 	return bestType, bestIdx
 }
 
 func findStatementStartHint(lower string) (string, int) {
 	keywords := []string{"select", "update", "delete", "insert"}
+	bestIdx := -1
+	bestType := ""
 	for _, kw := range keywords {
 		if idx := findKeywordPosition(lower, kw); idx >= 0 {
-			return kw, idx
+			bestIdx = idx
+			bestType = kw
+			break
 		}
 	}
-	return "", -1
+	if cteType, cteIdx, ok := findCTEStatementStart(lower); ok && (bestIdx == -1 || cteIdx < bestIdx) {
+		return cteType, cteIdx
+	}
+	return bestType, bestIdx
 }
 
 // lookupProcedureParams разрешает сигнатуру процедуры в value-режиме
