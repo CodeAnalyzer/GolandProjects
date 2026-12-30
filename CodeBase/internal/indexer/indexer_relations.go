@@ -294,6 +294,29 @@ func buildSQLProcedureTableRelations(procedureIDs map[string]int64, tableIDs map
 	return relations, nil
 }
 
+// findPendingProcForLine — источник вызова по проекции процедур накопителя
+// (change indexer-memory-footprint, design D3): то же правило, что
+// findProcedureForLine для парсерных model.SQLProcedure (сначала имя
+// вызывающей процедуры без учёта регистра, затем диапазон строк), отдельная
+// функция — чтобы не трогать T01-ветку, работающую с полными структурами.
+func findPendingProcForLine(procs []pendingProcRef, lineNumber int, callerName string) *pendingProcRef {
+	callerName = strings.TrimSpace(callerName)
+	if callerName != "" {
+		for i := range procs {
+			if strings.EqualFold(strings.TrimSpace(procs[i].Name), callerName) {
+				return &procs[i]
+			}
+		}
+	}
+	for i := range procs {
+		if lineNumber < procs[i].LineStart || (procs[i].LineEnd > 0 && lineNumber > procs[i].LineEnd) {
+			continue
+		}
+		return &procs[i]
+	}
+	return nil
+}
+
 func buildSQLProcedureCallRelationsWithTargetIDs(pending []*PendingSQLCallFile, targetIDs map[string]int64, reportProgress func(int)) []*model.Relation {
 	relations := make([]*model.Relation, 0)
 	seen := make(map[string]struct{})
@@ -309,18 +332,20 @@ func buildSQLProcedureCallRelationsWithTargetIDs(pending []*PendingSQLCallFile, 
 			reportProgress(1)
 		}
 		for _, call := range item.Calls {
-			if call == nil || strings.TrimSpace(call.CalleeName) == "" {
+			if strings.TrimSpace(call.Callee) == "" {
 				continue
 			}
-			sourceProc := findProcedureForLine(item.Procedures, call.LineNumber, call.CallerName)
+			sourceProc := findPendingProcForLine(item.Procs, call.LineNumber, call.Caller)
 			if sourceProc == nil {
 				continue
 			}
-			sourceID := item.ProcedureIDs[strings.ToLower(strings.TrimSpace(sourceProc.ProcName))]
+			// id источника заполнен при регистрации по тому же ключу
+			// lower(trim(name)), по которому работала карта имён (design D3).
+			sourceID := sourceProc.ID
 			if sourceID == 0 {
 				continue
 			}
-			targetID := targetIDs[strings.ToLower(strings.TrimSpace(call.CalleeName))]
+			targetID := targetIDs[strings.ToLower(strings.TrimSpace(call.Callee))]
 			if targetID == 0 {
 				continue
 			}

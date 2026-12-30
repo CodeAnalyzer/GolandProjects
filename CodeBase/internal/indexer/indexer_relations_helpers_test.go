@@ -103,25 +103,6 @@ func TestExtractReportParamRefsAndFindByName(t *testing.T) {
 	}
 }
 
-func TestCloneInt64Map(t *testing.T) {
-	original := map[string]int64{"a": 1, "b": 2, "c": 3}
-	cloned := cloneInt64Map(original)
-
-	if !reflect.DeepEqual(cloned, original) {
-		t.Fatalf("cloned map differs from original: cloned=%#v original=%#v", cloned, original)
-	}
-	if &cloned == &original {
-		t.Fatalf("cloned map is same reference as original")
-	}
-	cloned["a"] = 999
-	if original["a"] != 1 {
-		t.Fatalf("modifying cloned map affected original: original[a]=%d", original["a"])
-	}
-	if cloned["a"] != 999 {
-		t.Fatalf("cloned map modification failed: cloned[a]=%d", cloned["a"])
-	}
-}
-
 func TestBuildIncludePathCandidates(t *testing.T) {
 	idx := &Indexer{}
 

@@ -20,7 +20,7 @@ func TestPendingIncludeRefs_ConcurrentAddSnapshot(t *testing.T) {
 		go func(g int) {
 			defer wg.Done()
 			for i := 0; i < perGoroutine; i++ {
-				idx.addPendingIncludeRef(int64(g*perGoroutine+i), " X.H ", []IncludePathCandidate{{Path: `D:\A\B.H`, Level: 2}})
+				idx.addPendingIncludeRef(int64(g*perGoroutine+i), `D:\A\a.pas`, " X.H ", []IncludePathCandidate{{Path: `D:\A\B.H`, Level: 2}})
 			}
 		}(g)
 	}

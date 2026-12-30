@@ -85,6 +85,30 @@ func formatPipelineTimings(stats *model.ScanStats) string {
 	fmt.Fprintf(&b, "  Finalizing:       %d ms (scan run, ANALYZE, VACUUM %d ms)\n", stats.FinalizingMs, stats.VacuumMs)
 	fmt.Fprintf(&b, "  Total:            %d ms\n", stats.TotalMs)
 	fmt.Fprintf(&b, "  Unaccounted:      %d ms\n", stats.UnaccountedMs)
+	b.WriteString(formatMemoryPeakLines(stats))
+	return b.String()
+}
+
+// formatMemoryPeakLines — строки памяти в конце блока Stage timings (change
+// indexer-memory-footprint): пик к концу фазы индексации и общий пик с меткой
+// момента (фаза[/активные под-стадии]); нулевые значения — сэмплов не было
+// (проба не запускалась: тесты без пайплайна) — печатается n/a, состав
+// остального отчёта не меняется.
+func formatMemoryPeakLines(stats *model.ScanStats) string {
+	var b strings.Builder
+	indexing := "n/a"
+	if stats.MemIndexingHeapMB > 0 || stats.MemIndexingSysMB > 0 {
+		indexing = fmt.Sprintf("heap %d MB, sys %d MB", stats.MemIndexingHeapMB, stats.MemIndexingSysMB)
+	}
+	fmt.Fprintf(&b, "  Memory (indexing): %s\n", indexing)
+	peak := "n/a"
+	if stats.MemPeakHeapMB > 0 || stats.MemPeakSysMB > 0 {
+		peak = fmt.Sprintf("heap %d MB, sys %d MB", stats.MemPeakHeapMB, stats.MemPeakSysMB)
+		if stats.MemPeakAt != "" {
+			peak += " (" + stats.MemPeakAt + ")"
+		}
+	}
+	fmt.Fprintf(&b, "  Memory (peak):     %s\n", peak)
 	return b.String()
 }
 

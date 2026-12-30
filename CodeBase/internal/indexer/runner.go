@@ -87,6 +87,11 @@ func (idx *Indexer) runInitPipeline(ctx context.Context, rootPath string, parall
 	collector.Add(func(stats *model.ScanStats) { stats.Stage = "preparing: starting" })
 	stopProgress := startProgressReporter(collector.Snapshot)
 	defer stopProgress()
+	// Сэмплер памяти прогона (change indexer-memory-footprint, design D1):
+	// явный старт рядом с репортером и остановка через defer — ранние
+	// возвраты и отмена не оставляют горутину.
+	collector.StartMemoryProbe()
+	defer collector.StopMemoryProbe()
 	// Дамп профилировщика финализируется на любом выходе пайплайна
 	// (в т.ч. при отмене — записанное остаётся в файле).
 	defer idx.closeProfile()
@@ -149,6 +154,10 @@ errorLoopInit:
 
 	workersWG.Wait()
 	walkSaveDone := time.Now()
+	// Граница «конец индексации» для строки памяти отчёта (change
+	// indexer-memory-footprint): сэмпл до начала пост-обработки, вне Lock
+	// коллектора.
+	collector.MarkIndexingEnd()
 	if ctx.Err() == nil {
 		// Единый идемпотентный бэкфилл FTS-векторов после фазы обхода
 		// (walk-phase-roundtrip-cleanup): вставки файлов не заполняют
@@ -315,6 +324,19 @@ func (idx *Indexer) finalizeRun(ctx context.Context, rootPath string, collector 
 		stats.SafetyNetMs + stats.StateLoadMs + stats.WalkSaveMs + stats.ProcessMs +
 		stats.PostProcessMs + stats.FinalizingMs)
 	stats.PostSubstageMs = collector.SubstageTimings()
+	// Строка памяти отчёта (change indexer-memory-footprint): проба
+	// останавливается здесь явно — до чтения пиков, — чтобы сэмпл между чтением
+	// и defer StopMemoryProbe не терялся, а отчёт описывал весь прогон до этого
+	// момента; отложенный Stop пайплайна остаётся идемпотентным no-op.
+	// Незапущенная проба — нули → n/a в отчёте.
+	collector.StopMemoryProbe()
+	if peaks := collector.MemoryPeaks(); peaks.hasPeak {
+		stats.MemIndexingHeapMB = peaks.indexingEnd.heapMB
+		stats.MemIndexingSysMB = peaks.indexingEnd.sysMB
+		stats.MemPeakHeapMB = peaks.peak.heapMB
+		stats.MemPeakSysMB = peaks.peak.sysMB
+		stats.MemPeakAt = peaks.peak.at
+	}
 	// Снимок взят до финализации; возвращаемая структура описывает
 	// завершённый прогон и заканчивается фазой finalizing.
 	stats.Phase = model.RunPhaseFinalizing
@@ -396,6 +418,11 @@ func (idx *Indexer) UpdateScopedStartedAt(ctx context.Context, identityRoot stri
 	collector.Add(func(s *model.ScanStats) { s.Stage = "preparing: starting" })
 	stopProgress := startProgressReporter(collector.Snapshot)
 	defer stopProgress()
+	// Сэмплер памяти прогона (change indexer-memory-footprint, design D1):
+	// явный старт рядом с репортером и остановка через defer — ранние
+	// возвраты и отмена не оставляют горутину.
+	collector.StartMemoryProbe()
+	defer collector.StopMemoryProbe()
 	// Дамп профилировщика финализируется на любом выходе пайплайна
 	// (в т.ч. при отмене — записанное остаётся в файле).
 	defer idx.closeProfile()
@@ -624,6 +651,9 @@ errorLoopUpdate:
 	// Пул разбора завершён: дальше весь прогон идёт под строкой агрегатора
 	// пост-обработки, возврата к строке «indexing» нет.
 	collector.SetPhase(model.RunPhasePostProcessing)
+	// Граница «конец индексации» для строки памяти отчёта (change
+	// indexer-memory-footprint): сэмпл вне Lock коллектора.
+	collector.MarkIndexingEnd()
 
 	// Удалённые файлы = пути из предыдущего индекса, не увиденные источником
 	// (seen заполнен feeder'ом, канал закрыт — набор полный). В list-режиме

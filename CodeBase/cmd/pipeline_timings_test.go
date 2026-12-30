@@ -57,7 +57,9 @@ func TestFormatPipelineTimingsUpdate(t *testing.T) {
 		"    cleanup-branches:           3 ms\n" +
 		"  Finalizing:       38000 ms (scan run, ANALYZE, VACUUM 0 ms)\n" +
 		"  Total:            190071 ms\n" +
-		"  Unaccounted:      41 ms\n"
+		"  Unaccounted:      41 ms\n" +
+		"  Memory (indexing): n/a\n" +
+		"  Memory (peak):     n/a\n"
 
 	got := formatPipelineTimings(stats)
 	if got != want {
@@ -123,9 +125,58 @@ func TestFormatPipelineTimingsInit(t *testing.T) {
 		"  Finalizing:       20 ms (scan run, ANALYZE, VACUUM 0 ms)\n",
 		"  Total:            5571 ms\n",
 		"  Unaccounted:      1 ms\n",
+		"  Memory (indexing): n/a\n",
+		"  Memory (peak):     n/a\n",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("init report missing %q:\n%s", want, got)
 		}
+	}
+}
+
+// TestFormatPipelineTimingsMemory — строки памяти (change
+// indexer-memory-footprint): значения с меткой момента пика
+// (фаза/активные под-стадии), метка фазы при пике до пост-обработки, n/a при
+// незапущенной пробе; строки — последние в блоке, остальной отчёт не меняется.
+func TestFormatPipelineTimingsMemory(t *testing.T) {
+	stats := &model.ScanStats{
+		WalkSaveMs:        5000,
+		PostProcessMs:     400,
+		FinalizingMs:      20,
+		TotalMs:           5420,
+		UnaccountedMs:     0,
+		MemIndexingHeapMB: 1102,
+		MemIndexingSysMB:  1900,
+		MemPeakHeapMB:     1310,
+		MemPeakSysMB:      2140,
+		MemPeakAt:         "post-processing/fts-backfill, sql-fragments",
+	}
+	got := formatPipelineTimings(stats)
+	want := "  Unaccounted:      0 ms\n" +
+		"  Memory (indexing): heap 1102 MB, sys 1900 MB\n" +
+		"  Memory (peak):     heap 1310 MB, sys 2140 MB (post-processing/fts-backfill, sql-fragments)\n"
+	if !strings.HasSuffix(got, want) {
+		t.Errorf("memory lines missing or not at the end of the block:\n%s\nwant suffix:\n%s", got, want)
+	}
+	if !strings.Contains(got, "  Post-processing: 400 ms\n  Finalizing:") {
+		t.Errorf("timing lines changed around memory block:\n%s", got)
+	}
+
+	// Пик до пост-обработки — метка стадии прогона.
+	stats.MemPeakAt = "indexing"
+	got = formatPipelineTimings(stats)
+	if wantLine := "  Memory (peak):     heap 1310 MB, sys 2140 MB (indexing)\n"; !strings.Contains(got, wantLine) {
+		t.Errorf("peak line with phase label missing:\n%s", got)
+	}
+
+	// Проба не запускалась — нули → n/a в обеих строках.
+	stats.MemIndexingHeapMB, stats.MemIndexingSysMB = 0, 0
+	stats.MemPeakHeapMB, stats.MemPeakSysMB, stats.MemPeakAt = 0, 0, ""
+	got = formatPipelineTimings(stats)
+	if wantNA := "  Memory (indexing): n/a\n  Memory (peak):     n/a\n"; !strings.HasSuffix(got, wantNA) {
+		t.Errorf("n/a memory lines missing:\n%s", got)
+	}
+	if strings.Contains(got, "(n/a)") {
+		t.Errorf("empty label must not be printed in parentheses:\n%s", got)
 	}
 }

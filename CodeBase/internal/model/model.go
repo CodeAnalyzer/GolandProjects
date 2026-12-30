@@ -491,6 +491,17 @@ type ScanStats struct {
 	TotalMs       int64 // длительность прогона: старт (баннер) → завершение финализации
 	UnaccountedMs int64 // TotalMs минус сумма таймингов верхнего уровня
 
+	// Пиковое потребление памяти прогона (change indexer-memory-footprint):
+	// целые MiB; HeapAlloc — живая куча, Sys — память, полученная runtime у ОС.
+	// MemIndexing* — к концу фазы индексации (до пост-обработки), MemPeak* —
+	// за прогон, MemPeakAt — метка момента пика (фаза[/активные под-стадии]).
+	// Нули — проба не запускалась (тесты без пайплайна).
+	MemIndexingHeapMB int
+	MemIndexingSysMB  int
+	MemPeakHeapMB     int
+	MemPeakSysMB      int
+	MemPeakAt         string
+
 	// Состояние прогресса прогона (change progress-phase-sectioning).
 	Phase              RunPhase         // текущая фаза: post-processing / finalizing; "" — preparing либо indexing по Stage; в возвращённом ScanStats — finalizing
 	PostDone           int              // k: завершённые под-стадии пост-обработки

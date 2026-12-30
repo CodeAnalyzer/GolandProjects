@@ -27,9 +27,12 @@ func (idx *Indexer) addPendingMethod(methodID int64, className string, methodNam
 	idx.shared.pendingMu.Lock()
 	defer idx.shared.pendingMu.Unlock()
 	idx.shared.pendingMethods = append(idx.shared.pendingMethods, &PendingMethod{
-		MethodID:   methodID,
-		ClassName:  className,
-		MethodName: methodName,
+		MethodID: methodID,
+		// Интерн имён (design D2): копия вместо среза строки файла; байты
+		// те же — предупреждение «class not found» печатает прежние имена.
+		// FilePath — самостоятельная строка из fswalk.FileInfo, не интернится.
+		ClassName:  idx.shared.interned.intern(className),
+		MethodName: idx.shared.interned.intern(methodName),
 		FilePath:   filePath,
 	})
 }
@@ -39,7 +42,7 @@ func (idx *Indexer) addPendingClass(classID int64, className string, filePath st
 	defer idx.shared.pendingMu.Unlock()
 	idx.shared.pendingClasses = append(idx.shared.pendingClasses, &PendingClass{
 		ClassID:   classID,
-		ClassName: className,
+		ClassName: idx.shared.interned.intern(className),
 		FilePath:  filePath,
 	})
 }

@@ -81,6 +81,17 @@ type indexerSharedState struct {
 	// глобальный пакетный резолв — postProcessIncludeDirectives
 	// (change batch-include-resolution).
 	pendingIncludeRefs []*PendingIncludeRef
+	// interned — интерн идентификаторов, попадающих в pending (change
+	// indexer-memory-footprint, design D2): копия вместо среза исходного
+	// текста и один экземпляр данных на повторяющееся имя. Доступ — только
+	// под pendingMu.
+	interned internTable
+	// includeCandidates — интернинг списков кандидатов include (design D4):
+	// набор детерминирован тройкой (класс расширения источника, каталог
+	// источника, include-путь), поэтому все директивы с одной тройкой делят
+	// один неизменяемый слайс вместо ≤17×(24 B + путь) на каждую. Доступ —
+	// только под pendingMu.
+	includeCandidates map[includeCandidatesKey][]IncludePathCandidate
 	// Кэш ds_products: продуктов десятки, файлов — десятки тысяч,
 	// поэтому upsert в БД делаем только на промахе кэша.
 	dsProductMu    sync.Mutex
@@ -95,6 +106,16 @@ type indexerSharedState struct {
 	// Префиксная карта git-источников (discovery до обхода файлов):
 	// файлы из каталогов источников привязываются к продукту и линии.
 	sourceRegistry *sourceRegistry
+}
+
+// includeCandidatesKey — ключ интернинга списка кандидатов include: набор
+// кандидатов строится по разным правилам для PAS/INC и прочих пайплайнов
+// (buildIncludePathCandidates), поэтому класс расширения источника входит в
+// ключ — .pas и .sql одного каталога с одной директивой списками не делятся.
+type includeCandidatesKey struct {
+	ext     string // strings.ToLower(filepath.Ext(sourcePath))
+	dir     string // filepath.Dir(sourcePath)
+	include string // include-путь после TrimSpace и '\'→'/'
 }
 
 func newIndexerSharedState() *indexerSharedState {
@@ -113,12 +134,33 @@ func newIndexerSharedState() *indexerSharedState {
 	}
 }
 
+// PendingSQLCallFile — вызовы процедур одного SQL-файла, ожидающие глобального
+// резолва в пост-обработке. С change indexer-memory-footprint (design D3)
+// хранит компактную проекцию: процедуры-источники — имя, границы строк и id
+// (Description, Params, BodyHash парсерного model.SQLProcedure не удерживаются),
+// вызовы — value-слайс; карта имён → id не нужна: id источника заполняется при
+// регистрации по тому же ключу lower(trim(name)), по которому работала карта
+// FindSQLProcedureIDsByFile. Имена — интернированные копии (design D2).
 type PendingSQLCallFile struct {
-	FileID       int64
-	FilePath     string
-	Procedures   []*model.SQLProcedure
-	ProcedureIDs map[string]int64
-	Calls        []*model.SQLProcedureCall
+	FileID   int64
+	FilePath string
+	Procs    []pendingProcRef
+	Calls    []pendingCallRef
+}
+
+// pendingProcRef — проекция процедуры-источника, необходимая резолву вызовов.
+type pendingProcRef struct {
+	Name      string
+	ID        int64
+	LineStart int
+	LineEnd   int
+}
+
+// pendingCallRef — текстовый вызов процедуры из парсера (caller, callee, строка).
+type pendingCallRef struct {
+	Caller     string
+	Callee     string
+	LineNumber int
 }
 
 // PendingFragmentRef — накопленный fragment ref для глобального
@@ -228,6 +270,9 @@ type statsCollector struct {
 	postTimes    []int64          // elapsed закрытых под-стадий, мс
 	postNotes    []string         // заметки для финального отчёта
 	postDetailID model.SubstageID // под-стадия — владелец stats.PostDetail
+	// probe — сэмплер памяти прогона (change indexer-memory-footprint);
+	// запускается пайплайном явно (StartMemoryProbe), нулевое значение — no-op.
+	probe memoryProbe
 }
 
 type indexedFileJob struct {
@@ -577,18 +622,45 @@ func (idx *Indexer) logError(filePath string, format string, args ...interface{}
 	idx.errorLogger.Print(message)
 }
 
+// addPendingSQLCalls регистрирует вызовы процедур файла для глобального резолва.
+// Сигнатура прежняя (парсерный результат + карта имён), накопителю нужна только
+// проекция (design D3): имя процедуры через интерн, id — из procedureIDs по ключу
+// lower(trim(name)) (та же карта, по которой работал lookup в пост-обработке),
+// границы строк; nil-элементы пропускаются (пост-обработка их и так skipping'ала).
 func (idx *Indexer) addPendingSQLCalls(fileID int64, filePath string, procedures []*model.SQLProcedure, procedureIDs map[string]int64, calls []*model.SQLProcedureCall) {
 	if len(calls) == 0 {
 		return
 	}
 	idx.shared.pendingMu.Lock()
 	defer idx.shared.pendingMu.Unlock()
+	procs := make([]pendingProcRef, 0, len(procedures))
+	for _, proc := range procedures {
+		if proc == nil {
+			continue
+		}
+		procs = append(procs, pendingProcRef{
+			Name:      idx.shared.interned.intern(proc.ProcName),
+			ID:        procedureIDs[strings.ToLower(strings.TrimSpace(proc.ProcName))],
+			LineStart: proc.LineStart,
+			LineEnd:   proc.LineEnd,
+		})
+	}
+	projCalls := make([]pendingCallRef, 0, len(calls))
+	for _, call := range calls {
+		if call == nil {
+			continue
+		}
+		projCalls = append(projCalls, pendingCallRef{
+			Caller:     idx.shared.interned.intern(call.CallerName),
+			Callee:     idx.shared.interned.intern(call.CalleeName),
+			LineNumber: call.LineNumber,
+		})
+	}
 	idx.shared.pendingSQLCalls = append(idx.shared.pendingSQLCalls, &PendingSQLCallFile{
-		FileID:       fileID,
-		FilePath:     filePath,
-		Procedures:   append([]*model.SQLProcedure(nil), procedures...),
-		ProcedureIDs: cloneInt64Map(procedureIDs),
-		Calls:        append([]*model.SQLProcedureCall(nil), calls...),
+		FileID:   fileID,
+		FilePath: filePath,
+		Procs:    procs,
+		Calls:    projCalls,
 	})
 }
 
@@ -606,6 +678,15 @@ func (idx *Indexer) addPendingFragmentRefs(refs []*PendingFragmentRef) {
 	}
 	idx.shared.pendingMu.Lock()
 	defer idx.shared.pendingMu.Unlock()
+	// Интерн имён (design D2): копия без среза строки/стейтмента файла, одно
+	// хранилище данных на повторяющееся имя.
+	for _, ref := range refs {
+		if ref == nil {
+			continue
+		}
+		ref.TablesReferenced = idx.shared.interned.internStrings(ref.TablesReferenced)
+		ref.ProcCalls = idx.shared.interned.internStrings(ref.ProcCalls)
+	}
 	idx.shared.pendingFragmentRefs = append(idx.shared.pendingFragmentRefs, refs...)
 }
 
@@ -623,6 +704,11 @@ func (idx *Indexer) addPendingJSCallRefs(refs []*PendingJSCallRef) {
 	}
 	idx.shared.pendingMu.Lock()
 	defer idx.shared.pendingMu.Unlock()
+	for _, ref := range refs {
+		if ref != nil {
+			ref.ProcName = idx.shared.interned.intern(ref.ProcName)
+		}
+	}
 	idx.shared.pendingJSCallRefs = append(idx.shared.pendingJSCallRefs, refs...)
 }
 
@@ -640,6 +726,11 @@ func (idx *Indexer) addPendingT01SubscriberRefs(refs []*PendingT01SubscriberRef)
 	}
 	idx.shared.pendingMu.Lock()
 	defer idx.shared.pendingMu.Unlock()
+	for _, ref := range refs {
+		if ref != nil {
+			ref.CalleeName = idx.shared.interned.intern(ref.CalleeName)
+		}
+	}
 	idx.shared.pendingT01SubscriberRefs = append(idx.shared.pendingT01SubscriberRefs, refs...)
 }
 
@@ -657,6 +748,11 @@ func (idx *Indexer) addPendingAPIMacroRefs(refs []*PendingAPIMacroRef) {
 	}
 	idx.shared.pendingMu.Lock()
 	defer idx.shared.pendingMu.Unlock()
+	for _, ref := range refs {
+		if ref != nil {
+			ref.TargetName = idx.shared.interned.intern(ref.TargetName)
+		}
+	}
 	idx.shared.pendingAPIMacroRefs = append(idx.shared.pendingAPIMacroRefs, refs...)
 }
 
@@ -668,20 +764,39 @@ func (idx *Indexer) snapshotPendingAPIMacroRefs() []*PendingAPIMacroRef {
 	return refs
 }
 
-func (idx *Indexer) addPendingIncludeRef(directiveID int64, includePath string, candidates []IncludePathCandidate) {
-	normalized := make([]IncludePathCandidate, 0, len(candidates))
-	for _, candidate := range candidates {
-		normalized = append(normalized, IncludePathCandidate{
-			Path:  store.NormalizeLookupPath(candidate.Path),
-			Level: candidate.Level,
-		})
+// addPendingIncludeRef регистрирует include-директиву для глобального резолва.
+// Список нормализованных кандидатов интернится по ключу (класс расширения
+// источника, каталог источника, include-путь) — design D4 change
+// indexer-memory-footprint: директивы с одинаковой тройкой делят один слайс,
+// сырой include-путь хранится интернированной копией. Нормализация кандидатов
+// выполняется только на промахе (code-review L1): на попадании — основная масса
+// директив — готовый список просто переиспользуется.
+func (idx *Indexer) addPendingIncludeRef(directiveID int64, sourcePath string, includePath string, candidates []IncludePathCandidate) {
+	key := includeCandidatesKey{
+		ext:     strings.ToLower(filepath.Ext(sourcePath)),
+		dir:     filepath.Dir(sourcePath),
+		include: strings.ReplaceAll(strings.TrimSpace(includePath), `\`, "/"),
 	}
 	idx.shared.pendingMu.Lock()
 	defer idx.shared.pendingMu.Unlock()
+	shared, ok := idx.shared.includeCandidates[key]
+	if !ok {
+		shared = make([]IncludePathCandidate, 0, len(candidates))
+		for _, candidate := range candidates {
+			shared = append(shared, IncludePathCandidate{
+				Path:  store.NormalizeLookupPath(candidate.Path),
+				Level: candidate.Level,
+			})
+		}
+		if idx.shared.includeCandidates == nil {
+			idx.shared.includeCandidates = make(map[includeCandidatesKey][]IncludePathCandidate)
+		}
+		idx.shared.includeCandidates[key] = shared
+	}
 	idx.shared.pendingIncludeRefs = append(idx.shared.pendingIncludeRefs, &PendingIncludeRef{
 		DirectiveID: directiveID,
-		IncludePath: includePath,
-		Candidates:  normalized,
+		IncludePath: idx.shared.interned.intern(includePath),
+		Candidates:  shared,
 	})
 }
 
@@ -691,14 +806,6 @@ func (idx *Indexer) snapshotPendingIncludeRefs() []*PendingIncludeRef {
 	refs := append([]*PendingIncludeRef(nil), idx.shared.pendingIncludeRefs...)
 	idx.shared.pendingIncludeRefs = nil
 	return refs
-}
-
-func cloneInt64Map(values map[string]int64) map[string]int64 {
-	cloned := make(map[string]int64, len(values))
-	for key, value := range values {
-		cloned[key] = value
-	}
-	return cloned
 }
 
 // decodeIndexedFileContent декодирует уже прочитанные walker'ом байты файла
@@ -2243,7 +2350,7 @@ func (idx *Indexer) saveIncludeDirectives(ctx context.Context, fileID int64, pat
 			return fmt.Errorf("include directive batch: missing id for %q line %d", d.IncludePath, d.LineNumber)
 		}
 		next[key] = i + 1
-		idx.addPendingIncludeRef(queue[i], d.IncludePath, idx.buildIncludePathCandidates(path, d.IncludePath))
+		idx.addPendingIncludeRef(queue[i], path, d.IncludePath, idx.buildIncludePathCandidates(path, d.IncludePath))
 	}
 	return nil
 }

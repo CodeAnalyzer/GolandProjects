@@ -76,10 +76,7 @@ func collectUniqueSQLCallCalleeNames(pending []*PendingSQLCallFile) []string {
 			continue
 		}
 		for _, call := range item.Calls {
-			if call == nil {
-				continue
-			}
-			name := strings.TrimSpace(call.CalleeName)
+			name := strings.TrimSpace(call.Callee)
 			key := strings.ToLower(name)
 			if key == "" {
 				continue
